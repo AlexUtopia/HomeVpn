@@ -1,0 +1,221 @@
+#!/bin/bash
+
+# @file nuttx.include.sh
+# @brief Функции сборки NuttX (KERNEL) для ESP32-S3-DevKit (ESP32-S3-WROOM-2 N32R8)
+# @description
+# https://nuttx.apache.org/
+# https://github.com/apache/nuttx
+#
+# Валидировано на ESP32-S3-WROOM-2-N32R8V (32MB octal flash + 8MB PSRAM):
+#   - конфигурация esp32s3-devkit:kernel_oct (CONFIG_BUILD_KERNEL=y);
+#   - цепочка KERNEL: make -> make export -> (apps) mkimport -> make import
+#                     -> mkromfsimg -> make;
+#   - NSH загружается как ELF из ROMFS (/system/bin/init).
+#
+# Использует готовые функции из lib/bash репозитория HomeVpn.
+
+
+# @set NUTTX_TOOLCHAIN_PATH string Путь до тулчейна xtensa-esp-elf (GCC 14.2.0)
+# @set NUTTX_SRC_PATH string Путь до исходников nuttx
+# @set NUTTX_APPS_PATH string Путь до исходников nuttx-apps
+# @set NUTTX_VENV_PATH string Путь до python venv (esptool + kconfiglib)
+# @set NUTTX_HOST_TOOLS_PATH string Путь до host-инструментов (genromfs)
+# @set NUTTX_SERIAL_PORT string Последовательный порт платы (/dev/ttyUSB0)
+# @set NUTTX_BOARD_CONFIG string Конфигурация платы (esp32s3-devkit:kernel_oct)
+# @set NUTTX_CONFIG_FRAGMENT string Путь до файла-фрагмента .config (опции NET/WiFi/BLE/C++)
+
+
+# @description Добавить в PATH всё необходимое для сборки/прошивки
+# @exitcode 0 успешно
+function nuttx_export_path() {
+    export PATH="${NUTTX_HOST_TOOLS_PATH}/bin:${NUTTX_VENV_PATH}/bin:${NUTTX_TOOLCHAIN_PATH}/bin:${PATH}"
+    return 0
+}
+
+# @description Установить/проверить зависимости сборки NuttX
+# @exitcode 0 успешно
+function nuttx_setup_dependencies() {
+    # Хост-пакеты (cmake, picocom, curl, xz-utils, flex, bison, gperf, git)
+    package_manager_install_packages "cmake picocom curl xz-utils flex bison gperf git" || return $?
+
+    # Тулчейн xtensa-esp-elf
+    if [[ ! -x "${NUTTX_TOOLCHAIN_PATH}/bin/xtensa-esp32s3-elf-gcc" ]]; then
+        nuttx_download_toolchain || return $?
+    fi
+
+    # Python venv: esptool + kconfiglib (+ pyserial для проверки консоли)
+    if [[ ! -x "${NUTTX_VENV_PATH}/bin/esptool" ]]; then
+        python3 -m venv "${NUTTX_VENV_PATH}" || return $?
+        "${NUTTX_VENV_PATH}/bin/pip" install --quiet "esptool>=4.8.1" kconfiglib pyserial || return $?
+    fi
+
+    # genromfs (host-инструмент для mkromfsimg.sh). Собираем из исходников.
+    if [[ ! -x "${NUTTX_HOST_TOOLS_PATH}/bin/genromfs" ]]; then
+        nuttx_build_genromfs || return $?
+    fi
+    return 0
+}
+
+# @description Скачать тулчейн xtensa-esp-elf 14.2.0 (Espressif crosstool-NG)
+# @exitcode 0 успешно
+function nuttx_download_toolchain() {
+    local TOOLCHAIN_VERSION="14.2.0_20241119"
+    local TOOLCHAIN_URL="https://github.com/espressif/crosstool-NG/releases/download/esp-${TOOLCHAIN_VERSION}/xtensa-esp-elf-${TOOLCHAIN_VERSION}-x86_64-linux-gnu.tar.xz"
+    local TEMP_ARCHIVE_PATH
+    TEMP_ARCHIVE_PATH=$(mktemp) && trap_add_remove_temp_path_handler "${TEMP_ARCHIVE_PATH}" || return $?
+
+    fs_make_dirs "${NUTTX_TOOLCHAIN_PATH}" || return $?
+    download_file "${TOOLCHAIN_URL}" "${TEMP_ARCHIVE_PATH}" || return $?
+    tar -C "${NUTTX_TOOLCHAIN_PATH}" --strip-components 1 -xJf "${TEMP_ARCHIVE_PATH}" || return $?
+    return 0
+}
+
+# @description Собрать genromfs из исходников (нужен для генерации ROMFS)
+# @exitcode 0 успешно
+function nuttx_build_genromfs() {
+    local GENROMFS_SRC_PATH="${NUTTX_HOST_TOOLS_PATH}/src/genromfs"
+    fs_make_dirs "$(dirname "${GENROMFS_SRC_PATH}")" || return $?
+
+    if [[ ! -d "${GENROMFS_SRC_PATH}" ]]; then
+        git_clone_or_fetch "https://github.com/chexum/genromfs" "${GENROMFS_SRC_PATH}" "master" || return $?
+    fi
+
+    pushd "${GENROMFS_SRC_PATH}" || return $?
+    make
+    local COMMAND_CHAIN_RESULT=$?
+    popd
+    [[ ${COMMAND_CHAIN_RESULT} -eq 0 ]] || return ${COMMAND_CHAIN_RESULT}
+
+    fs_make_dirs "${NUTTX_HOST_TOOLS_PATH}/bin" || return $?
+    cp "${GENROMFS_SRC_PATH}/genromfs" "${NUTTX_HOST_TOOLS_PATH}/bin/genromfs" || return $?
+    return 0
+}
+
+# @description Клонировать/обновить исходники nuttx и nuttx-apps (ветка master)
+# @exitcode 0 успешно
+function nuttx_clone_or_fetch() {
+    git_setup || return $?
+
+    git_clone_or_fetch "https://github.com/apache/nuttx" "${NUTTX_SRC_PATH}" "master" || return $?
+    git_clone_or_fetch "https://github.com/apache/nuttx-apps" "${NUTTX_APPS_PATH}" "master" || return $?
+
+    # Зафиксировать воспроизводимый коммит (опционально)
+    if [[ -n "${NUTTX_PIN_COMMIT:-}" ]]; then
+        pushd "${NUTTX_SRC_PATH}" || return $?
+        git checkout "${NUTTX_PIN_COMMIT}"
+        local COMMAND_CHAIN_RESULT=$?
+        popd
+        [[ ${COMMAND_CHAIN_RESULT} -eq 0 ]] || return ${COMMAND_CHAIN_RESULT}
+    fi
+    return 0
+}
+
+# @description Сконфигурировать NuttX (KERNEL) и применить правки .config
+# Использует sed для host-настройки (kconfig-tweak из kconfig-frontends может отсутствовать)
+# @exitcode 0 успешно
+function nuttx_configure_kernel() {
+    nuttx_export_path || return $?
+
+    pushd "${NUTTX_SRC_PATH}" || return $?
+
+    make distclean || true
+
+    # configure.sh -a <app-dir> ожидает путь *относительно* каталога nuttx
+    # (см. tools/configure.sh: "-a <app-dir> is the path to the apps/ directory,
+    # relative to the nuttx"). Абсолютный путь ломает проверку
+    # "${TOPDIR}/${posappdir}" и приводит к тому, что CONFIG_APPS_DIR не
+    # прописывается (Kconfig потом падает с "..apps/Kconfig not found").
+    local APPS_DIR_REL
+    APPS_DIR_REL="$(realpath --relative-to="${NUTTX_SRC_PATH}" "${NUTTX_APPS_PATH}")" \
+        || return $?
+    ./tools/configure.sh -a "${APPS_DIR_REL}" "${NUTTX_BOARD_CONFIG}" || return $?
+
+    # Host-настройка: sethost.sh использует kconfig-tweak, которого может не быть.
+    # Для Linux: CONFIG_HOST_LINUX=y вместо CONFIG_HOST_MACOS/y.
+    sed -i 's/^CONFIG_HOST_MACOS=y$/CONFIG_HOST_LINUX=y/' .config
+
+    # Применить пользовательский фрагмент конфига (NET/WiFi/BLE/C++)
+    if [[ -n "${NUTTX_CONFIG_FRAGMENT:-}" && -f "${NUTTX_CONFIG_FRAGMENT}" ]]; then
+        cat "${NUTTX_CONFIG_FRAGMENT}" >> .config
+    fi
+
+    make olddefconfig || return $?
+
+    local COMMAND_CHAIN_RESULT=$?
+    popd
+    return ${COMMAND_CHAIN_RESULT}
+}
+
+# @description Собрать ядро KERNEL и приложения (NSH, wapi, dropbear) в ROMFS
+# Цепочка: make -> make export -> (apps) mkimport -> make import -> mkromfsimg -> make
+# @exitcode 0 успешно
+function nuttx_build_kernel() {
+    nuttx_export_path || return $?
+
+    pushd "${NUTTX_SRC_PATH}" || return $?
+
+    make -j"$(nproc --all)" || return $?
+    make export || return $?
+
+    local EXPORT_ARCHIVE
+    EXPORT_ARCHIVE=$(ls -1 nuttx-export-*.tar.gz | head -n 1) || return $?
+
+    pushd "${NUTTX_APPS_PATH}" || return $?
+    ./tools/mkimport.sh -z -x "${NUTTX_SRC_PATH}/${EXPORT_ARCHIVE}" || return $?
+    make import -j"$(nproc --all)" || return $?
+    ./tools/mkromfsimg.sh "${NUTTX_SRC_PATH}/boards/xtensa/esp32s3/esp32s3-devkit/src/romfs_boot.c" || return $?
+    local COMMAND_CHAIN_RESULT=$?
+    popd
+
+    [[ ${COMMAND_CHAIN_RESULT} -eq 0 ]] || return ${COMMAND_CHAIN_RESULT}
+
+    make -j"$(nproc --all)" || return $?
+
+    popd
+    return 0
+}
+
+# @description Прошить плату
+# @arg $1 string Порт (по умолчанию NUTTX_SERIAL_PORT)
+# @exitcode 0 успешно
+function nuttx_flash() {
+    local PORT="${1:-${NUTTX_SERIAL_PORT}}"
+    nuttx_export_path || return $?
+
+    pushd "${NUTTX_SRC_PATH}" || return $?
+    make flash ESPTOOL_PORT="${PORT}" ESPTOOL_BINDIR=./ -j"$(nproc --all)" || return $?
+    popd
+    return 0
+}
+
+# @description Прочитать консоль после сброса и записать в файл
+# Использует корректную последовательность сброса (DTR=False -> нормальная загрузка,
+# импульс RTS -> сброс EN). Вывод пишется в stdout.
+# @arg $1 string Порт
+# @arg $2 string Секунды чтения (по умолчанию 10)
+# @exitcode 0 успешно
+function nuttx_serial_boot_log() {
+    local PORT="${1:-${NUTTX_SERIAL_PORT}}"
+    local READ_SECONDS="${2:-10}"
+
+    "${NUTTX_VENV_PATH}/bin/python" - "${PORT}" "${READ_SECONDS}" <<'PYEOF' || return $?
+import serial, time, sys
+port = sys.argv[1]
+seconds = float(sys.argv[2])
+ser = serial.Serial(port, 115200, timeout=0.1)
+ser.setDTR(False)   # IO0 HIGH -> normal boot
+ser.setRTS(True)    # EN LOW  -> reset
+time.sleep(0.15)
+ser.setRTS(False)   # EN HIGH -> release, boot
+end = time.time() + seconds
+while time.time() < end:
+    d = ser.read(4096)
+    if d:
+        sys.stdout.write(d.decode('utf-8', errors='replace'))
+        sys.stdout.flush()
+    else:
+        time.sleep(0.02)
+ser.close()
+PYEOF
+    return 0
+}

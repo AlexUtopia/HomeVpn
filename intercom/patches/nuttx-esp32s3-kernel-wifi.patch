@@ -1,0 +1,667 @@
+diff --git a/arch/xtensa/src/common/espressif/Make.defs b/arch/xtensa/src/common/espressif/Make.defs
+index 57d8dad6a2..46f564f190 100644
+--- a/arch/xtensa/src/common/espressif/Make.defs
++++ b/arch/xtensa/src/common/espressif/Make.defs
+@@ -116,6 +116,14 @@ endif
+ ifeq ($(CONFIG_ESPRESSIF_WIRELESS),y)
+ CHIP_CSRCS += esp_wireless.c
+ CHIP_CSRCS += esp_wifi_utils.c
++ifeq ($(CONFIG_BUILD_KERNEL),y)
++# In a KERNEL build, redirect the HAL's free() calls to the kernel heap via
++# the linker so they pair with the kmm_malloc() that esp_hal_heap.h routes
++# malloc() to.  (A preprocessor macro can't be used: `free` is a common
++# struct member name, e.g. `m->free(m)`.)
++CHIP_CSRCS += esp_kheap.c
++LDFLAGS += --wrap=free
++endif
+ ifeq ($(CONFIG_ESPRESSIF_WIFI),y)
+ CHIP_CSRCS += esp_wifi_event_handler.c
+ CHIP_CSRCS += esp_wlan_netdev.c
+diff --git a/arch/xtensa/src/common/espressif/esp_kheap.c b/arch/xtensa/src/common/espressif/esp_kheap.c
+new file mode 100644
+index 0000000000..52392a51f5
+--- /dev/null
++++ b/arch/xtensa/src/common/espressif/esp_kheap.c
+@@ -0,0 +1,49 @@
++/****************************************************************************
++ * arch/xtensa/src/common/espressif/esp_kheap.c
++ *
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.  The
++ * ASF licenses this file to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance with the
++ * License.  You may obtain a copy of the License at
++ *
++ *   http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
++ * License for the specific language governing permissions and limitations
++ * under the License.
++ *
++ ****************************************************************************/
++
++/****************************************************************************
++ * Included Files
++ ****************************************************************************/
++
++#include <nuttx/config.h>
++#include <nuttx/kmalloc.h>
++
++#include "esp_heap_caps.h"
++
++/****************************************************************************
++ * Public Functions
++ ****************************************************************************/
++
++/* In a KERNEL build the esp-hal-3rdparty code runs in the kernel address
++ * space, where the plain libc free() targets the user heap (grown out of the
++ * PSRAM page pool).  Kernel threads have no address environment, so a plain
++ * free() there faults.  The linker wraps the free() references of the HAL
++ * into this function, which returns the memory to whichever heap it came
++ * from (PSRAM or internal SRAM).
++ *
++ * NOTE: this is done at link time (--wrap=free) rather than with a
++ * preprocessor macro because `free` is a common struct member name and a
++ * #define would corrupt code like `m->free(m)`.
++ */
++
++void __wrap_free(FAR void *mem)
++{
++  heap_caps_free(mem);
++}
+diff --git a/arch/xtensa/src/common/espressif/esp_wireless.c b/arch/xtensa/src/common/espressif/esp_wireless.c
+index 8d0318230c..7b489b5c8f 100644
+--- a/arch/xtensa/src/common/espressif/esp_wireless.c
++++ b/arch/xtensa/src/common/espressif/esp_wireless.c
+@@ -33,6 +33,18 @@
+ #include <netinet/in.h>
+ #include <sys/param.h>
+ 
++#include "esp_heap_caps.h"
++
++/* The PHY calibration data (control info, init-data tables and the init-data
++ * store) is read from the PHY partition into RAM and used by software; it is
++ * not DMA-accessible.  Route those allocations to the PSRAM heap (when the
++ * build has one) so the small internal-SRAM kernel heap stays free for the
++ * Wi-Fi DMA buffers, which must live there.
++ */
++
++#define phy_malloc(s)  heap_caps_malloc((s), MALLOC_CAP_SPIRAM)
++#define phy_free(p)    heap_caps_free(p)
++
+ #include "xtensa.h"
+ #ifdef CONFIG_ARCH_CHIP_ESP32
+ #include "hardware/esp32_dport.h"
+@@ -543,7 +555,7 @@ static int phy_get_multiple_init_data(uint8_t *data, size_t length,
+                                       phy_init_data_type_t init_data_type)
+ {
+   phy_control_info_data_t *control_info = (phy_control_info_data_t *)
+-                                kmm_malloc(sizeof(phy_control_info_data_t));
++                                phy_malloc(sizeof(phy_control_info_data_t));
+   if (control_info == NULL)
+     {
+       wlerr("ERROR: Failed to allocate memory for\
+@@ -557,7 +569,7 @@ static int phy_get_multiple_init_data(uint8_t *data, size_t length,
+                                sizeof(phy_control_info_data_t));
+   if (ret != OK)
+     {
+-      kmm_free(control_info);
++      phy_free(control_info);
+       wlerr("ERROR: Failed to read PHY control info data partition\n");
+       return ret;
+     }
+@@ -570,23 +582,23 @@ static int phy_get_multiple_init_data(uint8_t *data, size_t length,
+                           sizeof(control_info->control_info_checksum));
+       if (ret != OK)
+         {
+-          kmm_free(control_info);
++          phy_free(control_info);
+           wlerr("ERROR: PHY init data control info check error\n");
+           return ret;
+         }
+     }
+   else
+     {
+-      kmm_free(control_info);
++      phy_free(control_info);
+       wlerr("ERROR: Check algorithm not CRC, PHY init data update failed\n");
+       return ERROR;
+     }
+ 
+   uint8_t *init_data_multiple = (uint8_t *)
+-        kmm_malloc(sizeof(esp_phy_init_data_t) * control_info->number);
++        phy_malloc(sizeof(esp_phy_init_data_t) * control_info->number);
+   if (init_data_multiple == NULL)
+     {
+-      kmm_free(control_info);
++      phy_free(control_info);
+       wlerr("ERROR: Failed to allocate memory for PHY init data\n");
+       return -ENOMEM;
+     }
+@@ -596,8 +608,8 @@ static int phy_get_multiple_init_data(uint8_t *data, size_t length,
+           sizeof(esp_phy_init_data_t) * control_info->number);
+   if (ret != OK)
+     {
+-      kmm_free(init_data_multiple);
+-      kmm_free(control_info);
++      phy_free(init_data_multiple);
++      phy_free(control_info);
+       wlerr("ERROR: Failed to read PHY init data multiple bin partition\n");
+       return ret;
+     }
+@@ -609,16 +621,16 @@ static int phy_get_multiple_init_data(uint8_t *data, size_t length,
+               sizeof(esp_phy_init_data_t) * control_info->number);
+       if (ret != OK)
+         {
+-          kmm_free(init_data_multiple);
+-          kmm_free(control_info);
++          phy_free(init_data_multiple);
++          phy_free(control_info);
+           wlerr("ERROR: PHY init data multiple bin check error\n");
+           return ret;
+         }
+     }
+   else
+     {
+-      kmm_free(init_data_multiple);
+-      kmm_free(control_info);
++      phy_free(init_data_multiple);
++      phy_free(control_info);
+       wlerr("ERROR: Check algorithm not CRC, PHY init data update failed\n");
+       return ERROR;
+     }
+@@ -636,8 +648,8 @@ static int phy_get_multiple_init_data(uint8_t *data, size_t length,
+       g_phy_init_data_type = init_data_type;
+     }
+ 
+-  kmm_free(init_data_multiple);
+-  kmm_free(control_info);
++  phy_free(init_data_multiple);
++  phy_free(control_info);
+   return OK;
+ }
+ 
+@@ -660,7 +672,7 @@ static int phy_update_init_data(phy_init_data_type_t init_data_type)
+   int ret;
+   size_t length = sizeof(phy_init_magic_pre) +
+       sizeof(esp_phy_init_data_t) + sizeof(phy_init_magic_post);
+-  uint8_t *init_data_store = kmm_malloc(length);
++  uint8_t *init_data_store = phy_malloc(length);
+   if (init_data_store == NULL)
+     {
+       wlerr("ERROR: Failed to allocate memory for updated country code "
+@@ -672,7 +684,7 @@ static int phy_update_init_data(phy_init_data_type_t init_data_type)
+                            length);
+   if (ret != OK)
+     {
+-      kmm_free(init_data_store);
++      phy_free(init_data_store);
+       wlerr("ERROR: Failed to read updated country code PHY data\n");
+       return ret;
+     }
+@@ -682,7 +694,7 @@ static int phy_update_init_data(phy_init_data_type_t init_data_type)
+       memcmp(init_data_store + length - sizeof(phy_init_magic_post),
+              PHY_INIT_MAGIC, sizeof(phy_init_magic_post)) != 0)
+     {
+-      kmm_free(init_data_store);
++      phy_free(init_data_store);
+       wlerr("ERROR: Failed to validate updated country code PHY data\n");
+       return ERROR;
+     }
+@@ -695,7 +707,7 @@ static int phy_update_init_data(phy_init_data_type_t init_data_type)
+                                        init_data_type);
+       if (ret != OK)
+         {
+-          kmm_free(init_data_store);
++          phy_free(init_data_store);
+ #ifdef CONFIG_ESPRESSIF_PHY_INIT_DATA_ERROR
+           abort();
+ #else
+@@ -715,7 +727,7 @@ static int phy_update_init_data(phy_init_data_type_t init_data_type)
+       if (ret != OK)
+         {
+           wlerr("ERROR: PHY init data failed to load\n");
+-          kmm_free(init_data_store);
++          phy_free(init_data_store);
+           return ret;
+         }
+ 
+@@ -725,7 +737,7 @@ static int phy_update_init_data(phy_init_data_type_t init_data_type)
+       g_current_apply_phy_init_data = g_phy_init_data_type;
+     }
+ 
+-  kmm_free(init_data_store);
++  phy_free(init_data_store);
+   return OK;
+ }
+ 
+@@ -752,7 +764,7 @@ const esp_phy_init_data_t *esp_phy_get_init_data(void)
+   int ret;
+   size_t length = sizeof(phy_init_magic_pre) +
+                   sizeof(esp_phy_init_data_t) + sizeof(phy_init_magic_post);
+-  uint8_t *init_data_store = kmm_malloc(length);
++  uint8_t *init_data_store = phy_malloc(length);
+   if (init_data_store == NULL)
+     {
+       wlerr("ERROR: Failed to allocate memory for PHY init data\n");
+@@ -764,7 +776,7 @@ const esp_phy_init_data_t *esp_phy_get_init_data(void)
+   if (ret != OK)
+     {
+       wlerr("ERROR: Failed to get read data from MTD\n");
+-      kmm_free(init_data_store);
++      phy_free(init_data_store);
+       return NULL;
+     }
+ 
+@@ -794,12 +806,12 @@ const esp_phy_init_data_t *esp_phy_get_init_data(void)
+       if (ret != OK)
+         {
+           wlerr("ERROR: Failed to write default PHY data partition\n");
+-          kmm_free(init_data_store);
++          phy_free(init_data_store);
+           return NULL;
+         }
+ #else /* CONFIG_ESPRESSIF_PHY_DEFAULT_INIT_IF_INVALID */
+       wlerr("ERROR: Failed to validate PHY data partition\n");
+-      kmm_free(init_data_store);
++      phy_free(init_data_store);
+       return NULL;
+ #endif
+     }
+@@ -838,7 +850,7 @@ const esp_phy_init_data_t *esp_phy_get_init_data(void)
+ 
+ void esp_phy_release_init_data(const esp_phy_init_data_t *init_data)
+ {
+-  kmm_free((uint8_t *)init_data - sizeof(phy_init_magic_pre));
++  phy_free((uint8_t *)init_data - sizeof(phy_init_magic_pre));
+ }
+ 
+ #else /* CONFIG_ESPRESSIF_PHY_INIT_DATA_IN_PARTITION */
+diff --git a/arch/xtensa/src/common/espressif/platform_include/esp_hal_heap.h b/arch/xtensa/src/common/espressif/platform_include/esp_hal_heap.h
+index a420260c34..c5922b76a0 100644
+--- a/arch/xtensa/src/common/espressif/platform_include/esp_hal_heap.h
++++ b/arch/xtensa/src/common/espressif/platform_include/esp_hal_heap.h
+@@ -29,28 +29,50 @@
+ 
+ #include <nuttx/config.h>
+ 
+-#ifdef CONFIG_MM_KERNEL_HEAP
+-#  include <stdlib.h>
++#ifndef __ASSEMBLY__
++#  include <nuttx/kmalloc.h>
++
++#  ifdef CONFIG_MM_KERNEL_HEAP
++#    include <stdlib.h>
+ 
+ /****************************************************************************
+- * Public Function Prototypes
++ * Included Files (HAL)
+  ****************************************************************************/
+ 
+-void heap_caps_free(void *ptr);
++#    include "esp_heap_caps.h"
+ 
+ /****************************************************************************
+  * Pre-processor Definitions
+  ****************************************************************************/
+ 
+-/* In ESP-IDF, free() is equivalent to heap_caps_free().  In NuttX flat
+- * builds with CONFIG_MM_KERNEL_HEAP (e.g. CONFIG_ESP32S3_SPIRAM_USER_HEAP),
+- * heap_caps_calloc()/malloc() allocate from the kernel heap (g_kmmheap)
+- * while libc free() targets the user heap (g_mmheap).  Route free() calls
+- * in esp-hal-3rdparty component sources through heap_caps_free() so every
+- * heap_caps_* allocation is returned to the heap it came from.
++/* In a KERNEL build the esp-hal-3rdparty code runs entirely in the kernel
++ * address space.  The plain libc malloc()/calloc()/realloc()/memalign()
++ * target the user heap, which is grown out of the PSRAM page pool by
++ * pgalloc() and requires the current task to have an address environment.
++ * Kernel threads (e.g. the idle task and the Wi-Fi task) have none, so a
++ * plain malloc() there faults.
++ *
++ * Route these to heap_caps_* with MALLOC_CAP_SPIRAM: heap_caps_malloc() then
++ * serves them from the kernel's PSRAM heap when one is present (and falls
++ * back to the internal-SRAM kernel heap otherwise).  DMA buffers are NOT
++ * affected: the HAL requests those explicitly with heap_caps_malloc(
++ * MALLOC_CAP_DMA), which stays in internal SRAM.
++ *
++ * NOTE: free() is deliberately NOT redirected here as a macro: `free` is a
++ * common struct member name (e.g. a function-pointer `free` field), so a
++ * #define would corrupt code like `m->free(m)`.  The free path is handled
++ * at link time instead (--wrap=free -> heap_caps_free).
+  */
+ 
+-#  define free(p) heap_caps_free(p)
+-#endif
++#    ifdef CONFIG_BUILD_KERNEL
++#      define malloc(s)       heap_caps_malloc((s), MALLOC_CAP_SPIRAM)
++#      define calloc(n, s)    heap_caps_calloc((n), (s), MALLOC_CAP_SPIRAM)
++#      define realloc(p, s)   heap_caps_realloc((p), (s), MALLOC_CAP_SPIRAM)
++#      define memalign(a, s)  heap_caps_aligned_alloc((a), (s), \
++                                                     MALLOC_CAP_SPIRAM)
++#      define zalloc(s)       heap_caps_calloc(1, (s), MALLOC_CAP_SPIRAM)
++#    endif
++#  endif
++#endif /* !__ASSEMBLY__ */
+ 
+ #endif /* __ARCH_XTENSA_SRC_COMMON_ESPRESSIF_PLATFORM_INCLUDE_ESP_HAL_HEAP_H */
+diff --git a/arch/xtensa/src/esp32s3/Kconfig b/arch/xtensa/src/esp32s3/Kconfig
+index e59d6aefd0..92554da203 100644
+--- a/arch/xtensa/src/esp32s3/Kconfig
++++ b/arch/xtensa/src/esp32s3/Kconfig
+@@ -746,6 +746,7 @@ config ESP32S3_RNG
+ 
+ config ESP32S3_SPIRAM
+ 	bool "SPI RAM Support"
++	select ARCH_HAVE_EXTRA_HEAPS if ARCH_ADDRENV
+ 	default n
+ 
+ config ESP32S3_SPI2
+diff --git a/arch/xtensa/src/esp32s3/Make.defs b/arch/xtensa/src/esp32s3/Make.defs
+index 6ff69105c3..334bff8105 100644
+--- a/arch/xtensa/src/esp32s3/Make.defs
++++ b/arch/xtensa/src/esp32s3/Make.defs
+@@ -170,6 +170,10 @@ ifeq ($(CONFIG_ESP32S3_SPIRAM),y)
+ CHIP_CSRCS += esp32s3_spiram.c
+ CHIP_CSRCS += esp32s3_himem.c
+ 
++ifeq ($(CONFIG_ARCH_ADDRENV),y)
++CHIP_CSRCS += esp32s3_kernel_psram.c
++endif
++
+ ifeq ($(CONFIG_ESP32S3_SPIRAM_MODE_QUAD),y)
+ CHIP_CSRCS += esp32s3_psram_quad.c
+ endif
+@@ -283,6 +287,20 @@ ifneq ($(USE_NXTMPDIR_ESP_REPO_DIRECTLY),y)
+ 	$(Q) git -C chip/$(ESP_HAL_3RDPARTY_REPO) checkout --quiet $(ESP_HAL_3RDPARTY_VERSION)
+ endif
+ 
++# Force-include the NuttX configuration for the esp-hal-3rdparty sources,
++# which do not include <nuttx/config.h> themselves.  sdkconfig.h maps the
++# CONFIG_ESPRESSIF_* symbols to the ESP-IDF CONFIG_* ones and needs them to be
++# defined.  Previously this was only done via esp_hal_heap.h (gated on
++# CONFIG_MM_KERNEL_HEAP), which broke KERNEL builds where CONFIG_ESPRESSIF_WIFI
++# never reached the HAL and wifi_module_enable()/disable() were compiled out.
++#
++# esp_hal_heap.h also routes the libc malloc/calloc/realloc/memalign/free to
++# the kernel heap in a KERNEL build: the user heap is grown out of the PSRAM
++# page pool by pgalloc() and cannot be used by kernel threads (no address
++# environment).
++
++CFLAGS += -include $(TOPDIR)$(DELIM)arch$(DELIM)$(CONFIG_ARCH)$(DELIM)src$(DELIM)common$(DELIM)espressif$(DELIM)platform_include$(DELIM)esp_hal_heap.h
++
+ # Silent preprocessor warnings
+ 
+ CFLAGS += -Wno-undef -Wno-unused-variable -fno-jump-tables -fno-tree-switch-conversion -Wno-deprecated-declarations
+diff --git a/arch/xtensa/src/esp32s3/esp32s3_extraheaps.c b/arch/xtensa/src/esp32s3/esp32s3_extraheaps.c
+index 6ca823684d..17592a8790 100644
+--- a/arch/xtensa/src/esp32s3/esp32s3_extraheaps.c
++++ b/arch/xtensa/src/esp32s3/esp32s3_extraheaps.c
+@@ -28,6 +28,10 @@
+ #include <nuttx/arch.h>
+ #include <nuttx/mm/mm.h>
+ 
++#ifdef CONFIG_ESP32S3_SPIRAM
++#  include "esp32s3_kernel_psram.h"
++#endif
++
+ #ifdef CONFIG_ESP32S3_RTC_HEAP
+ #  include "esp32s3_rtcheap.h"
+ #endif
+@@ -46,6 +50,11 @@
+ 
+ void up_extraheaps_init(void)
+ {
++#ifdef CONFIG_ESP32S3_SPIRAM
++  /* Initialize the kernel's PSRAM heap (the slice above the page pool). */
++
++  esp32s3_kernel_psram_init();
++#endif
+ #ifdef CONFIG_XTENSA_IMEM_USE_SEPARATE_HEAP
+   xtensa_imm_initialize();
+ #endif
+diff --git a/arch/xtensa/src/esp32s3/esp32s3_kernel_psram.c b/arch/xtensa/src/esp32s3/esp32s3_kernel_psram.c
+new file mode 100644
+index 0000000000..70fdbe7cdd
+--- /dev/null
++++ b/arch/xtensa/src/esp32s3/esp32s3_kernel_psram.c
+@@ -0,0 +1,120 @@
++/****************************************************************************
++ * arch/xtensa/src/esp32s3/esp32s3_kernel_psram.c
++ *
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.  The
++ * ASF licenses this file to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance with the
++ * License.  You may obtain a copy of the License at
++ *
++ *   http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
++ * License for the specific language governing permissions and limitations
++ * under the License.
++ *
++ ****************************************************************************/
++
++/****************************************************************************
++ * Included Files
++ ****************************************************************************/
++
++#include <nuttx/config.h>
++#include <nuttx/mm/mm.h>
++
++#include <debug.h>
++#include <inttypes.h>
++
++#include "esp32s3_kernel_psram.h"
++
++/****************************************************************************
++ * Private Data
++ ****************************************************************************/
++
++/* The slice of external PSRAM kept for the kernel.  It is a *separate* heap
++ * from g_kmmheap (internal SRAM) so that DMA-capable allocations made against
++ * the internal SRAM never fall through to PSRAM: the ESP32-S3 DMA engines
++ * cannot reach external memory.
++ */
++
++static struct mm_heap_s *g_kernel_psram_heap;
++
++/****************************************************************************
++ * Public Data
++ ****************************************************************************/
++
++uintptr_t g_kernel_psram_vbase;
++size_t    g_kernel_psram_size;
++
++/****************************************************************************
++ * Public Functions
++ ****************************************************************************/
++
++void esp32s3_kernel_psram_init(void)
++{
++  if (g_kernel_psram_vbase != 0 && g_kernel_psram_size > 0)
++    {
++      _err("kernel PSRAM heap: vbase=%08" PRIxPTR " size=%zu\n",
++           g_kernel_psram_vbase, g_kernel_psram_size);
++      g_kernel_psram_heap = mm_initialize("kernel_psram",
++                                          (FAR void *)g_kernel_psram_vbase,
++                                          g_kernel_psram_size);
++      _err("kernel PSRAM heap initialized: %p\n", g_kernel_psram_heap);
++    }
++  else
++    {
++      _err("kernel PSRAM heap: NOT available (vbase=%08" PRIxPTR
++           " size=%zu)\n", g_kernel_psram_vbase, g_kernel_psram_size);
++    }
++}
++
++void *esp32s3_psram_malloc(size_t size)
++{
++  if (g_kernel_psram_heap == NULL)
++    {
++      return NULL;
++    }
++
++  return mm_malloc(g_kernel_psram_heap, size);
++}
++
++void *esp32s3_psram_calloc(size_t n, size_t elem_size)
++{
++  if (g_kernel_psram_heap == NULL)
++    {
++      return NULL;
++    }
++
++  return mm_calloc(g_kernel_psram_heap, n, elem_size);
++}
++
++void *esp32s3_psram_realloc(FAR void *mem, size_t size)
++{
++  if (g_kernel_psram_heap == NULL)
++    {
++      return NULL;
++    }
++
++  return mm_realloc(g_kernel_psram_heap, mem, size);
++}
++
++void esp32s3_psram_free(FAR void *mem)
++{
++  if (g_kernel_psram_heap != NULL)
++    {
++      mm_free(g_kernel_psram_heap, mem);
++    }
++}
++
++bool esp32s3_psram_heapmember(FAR void *mem)
++{
++  if (g_kernel_psram_heap == NULL)
++    {
++      return false;
++    }
++
++  return mm_heapmember(g_kernel_psram_heap, mem);
++}
+diff --git a/arch/xtensa/src/esp32s3/esp32s3_kernel_psram.h b/arch/xtensa/src/esp32s3/esp32s3_kernel_psram.h
+new file mode 100644
+index 0000000000..071a846a04
+--- /dev/null
++++ b/arch/xtensa/src/esp32s3/esp32s3_kernel_psram.h
+@@ -0,0 +1,57 @@
++/****************************************************************************
++ * arch/xtensa/src/esp32s3/esp32s3_kernel_psram.h
++ *
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.  The
++ * ASF licenses this file to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance with the
++ * License.  You may obtain a copy of the License at
++ *
++ *   http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
++ * License for the specific language governing permissions and limitations
++ * under the License.
++ *
++ ****************************************************************************/
++
++#ifndef __ARCH_XTENSA_SRC_ESP32S3_ESP32S3_KERNEL_PSRAM_H
++#define __ARCH_XTENSA_SRC_ESP32S3_ESP32S3_KERNEL_PSRAM_H
++
++/****************************************************************************
++ * Included Files
++ ****************************************************************************/
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdbool.h>
++
++/****************************************************************************
++ * Public Data
++ ****************************************************************************/
++
++/* The slice of the external PSRAM that lies *above* the page pool and stays
++ * mapped for the kernel.  Set by up_allocate_pgheap() once the pool size is
++ * known; zero when no PSRAM is reserved for the kernel (page pool covers the
++ * whole device).
++ */
++
++extern uintptr_t g_kernel_psram_vbase;
++extern size_t    g_kernel_psram_size;
++
++/****************************************************************************
++ * Public Function Prototypes
++ ****************************************************************************/
++
++void  esp32s3_kernel_psram_init(void);
++
++void *esp32s3_psram_malloc(size_t size);
++void *esp32s3_psram_calloc(size_t n, size_t elem_size);
++void *esp32s3_psram_realloc(void *mem, size_t size);
++void  esp32s3_psram_free(void *mem);
++bool  esp32s3_psram_heapmember(void *mem);
++
++#endif /* __ARCH_XTENSA_SRC_ESP32S3_ESP32S3_KERNEL_PSRAM_H */
+diff --git a/arch/xtensa/src/esp32s3/esp32s3_pgalloc.c b/arch/xtensa/src/esp32s3/esp32s3_pgalloc.c
+index 4ff275ddc9..e9b0119ef4 100644
+--- a/arch/xtensa/src/esp32s3/esp32s3_pgalloc.c
++++ b/arch/xtensa/src/esp32s3/esp32s3_pgalloc.c
+@@ -44,6 +44,7 @@
+ 
+ #ifdef CONFIG_ESP32S3_SPIRAM
+ #  include "esp32s3_spiram.h"
++#  include "esp32s3_kernel_psram.h"
+ #endif
+ 
+ #if defined(CONFIG_ESP32S3_SPIRAM) && defined(CONFIG_ARCH_ADDRENV)
+@@ -254,14 +255,23 @@ void up_allocate_pgheap(void **heap_start, size_t *heap_size)
+       }
+ 
+     /* Everything above has been established while the PSRAM was still
+-     * mapped, which is the only time it can be.  Now take the whole mapping
+-     * away, not only the pool's share: the internal SRAM is the kernel's
+-     * memory and the PSRAM is the memory of the processes.  From here the
+-     * kernel reaches a pool page only through esp32s3_pgmap(), and an
+-     * unprivileged task reaches one only if it is its own.
++     * mapped, which is the only time it can be.  Now take the mapping of the
++     * page pool away (and the reserved first page below it): the internal
++     * SRAM is the kernel's memory and the PSRAM is the memory of the
++     * processes.  From here the kernel reaches a pool page only through
++     * esp32s3_pgmap(), and an unprivileged task reaches one only if it is
++     * its own.
++     *
++     * The PSRAM *above* the pool -- when CONFIG_ARCH_PGPOOL_SIZE is smaller
++     * than the device -- stays mapped and is handed to the kernel as a
++     * separate heap (esp32s3_kernel_psram_init).  DMA-capable allocations
++     * must never land there, so it is kept apart from g_kmmheap.
+      */
+ 
+-    esp32s3_pgpool_unmap(ramstart, ramend - ramstart);
++    g_kernel_psram_vbase = poolvbase + ESP32S3_PGPOOL_SIZE;
++    g_kernel_psram_size  = ramend - g_kernel_psram_vbase;
++
++    esp32s3_pgpool_unmap(ramstart, g_kernel_psram_vbase - ramstart);
+   }
+ #endif
+ 
+diff --git a/libs/libc/tls/Kconfig b/libs/libc/tls/Kconfig
+index 40561fdbe5..f8c169fa2c 100644
+--- a/libs/libc/tls/Kconfig
++++ b/libs/libc/tls/Kconfig
+@@ -107,7 +107,6 @@ config TLS_NELEM
+ 
+ config TLS_TASK_NELEM
+ 	int "Number of Task Local Storage elements"
+-	depends on !BUILD_KERNEL
+ 	default 0
+ 	range 0 255
+ 	---help---

@@ -1,0 +1,76 @@
+Итоговый план сборки NuttX 13.1.1 для ESP32-S3-DevKit (ESP32-S3-WROOM-2 N32R8)
+1. Цель
+Собрать NuttX в режиме KERNEL для платы esp32s3-devkit, поднять Wi-Fi (STA UtopiaNet) + BLE, консоль NSH, SSH (dropbear), и запустить из LittleFS отдельное ELF-приложение intercom — TCP-эхо-сервер на C++20 + boost::asio 1.93.0 + корутины. Критерий успеха: TCP-эхо с хоста и SSH-вход с хоста.
+2. Целевая конфигурация
+Параметр	Значение
+Ядро	apache/nuttx @ nuttx-13.1.1
+Приложения	apache/nuttx-apps @ nuttx-13.1.1
+Плата / чип	esp32s3-devkit, ESP32-S3-WROOM-2-N32R8(V) (octal flash 32MB + octal PSRAM 8MB)
+Режим сборки	KERNEL (CONFIG_BUILD_KERNEL=y), базис — esp32s3-devkit:kernel_oct
+Тулчейн	GCC xtensa-esp-elf-14.2.0_20241119 (clang для Xtensa не поддерживается NuttX)
+Транспорт	USB-UART CP2102 → /dev/ttyUSB0 (115200 8N1)
+3. Разметка flash 32 МБ (MCUboot / OTA)
+Регион	Смещение	Размер	Назначение
+MCUboot bootloader	0x000000	0x10000 (64 КБ)	вторичный загрузчик (make bootloader)
+E-Fuse virtual (резерв)	0x010000	0x10000 (64 КБ)	резервируется всегда
+Primary slot /dev/ota0	0x020000	0x400000 (4 МБ)	рабочая прошивка (kernel + ROMFS: NSH/dropbear)
+Secondary slot /dev/ota1	0x420000	0x400000 (4 МБ)	приём OTA-обновления
+Scratch /dev/otascratch	0x820000	0x40000 (256 КБ)	своп слотов MCUboot
+Storage MTD (LittleFS /data)	0x860000	~23,6 МБ	приложение intercom (ELF), логи, конфиги
+Размеры слотов управляются Kconfig-опциями (ESPRESSIF_OTA_SLOT_SIZE, ESPRESSIF_STORAGE_MTD_OFFSET/SIZE и др.) — легко меняются.
+4. Конфигурация C++ (зафиксировано)
+Опция	Значение
+STL	LLVM libc++ 17.0.6 (CONFIG_LIBCXX=y) — вендорится в NuttX, не из тулчейна
+ABI	libc++abi 17.0.6 (CONFIG_LIBCXXABI=y)
+Стандарт	gnu++20 (C++20; это практический максимум: libc++ 17.0.6 полностью покрывает C++20)
+Исключения	CONFIG_CXX_EXCEPTION=y
+RTTI	CONFIG_CXX_RTTI=y
+TLS	CONFIG_TLS_NELEM > 0 (требование libc++)
+Boost::asio — POSIX-режим (pthread + BSD-sockets); корутины — через C++20 asio::awaitable/co_spawn (не boost::context, у которого нет Xtensa-порта).
+5. Этапы реализации
+Фаза 0 — окружение
+- Пакеты: cmake, ninja, picocom, curl, xz-utils, build-зависимости; esptool>=4.8.1 + kconfiglib в venv.
+- В /opt: тулчейн → /opt/xtensa-esp-elf-gcc; nuttx → /opt/nuttx/src; nuttx-apps → /opt/nuttx-apps/src; boost 1.93.0 → /opt/boost/src (функции git_clone_or_fetch/download_* из lib/bash).
+Фаза 1 — базовый KERNEL + NSH (п.1, 1.1, 3)
+- ./tools/configure.sh esp32s3-devkit:kernel_oct; включить LIBCXX/LIBCXXABI/EXCEPTION/RTTI/TLS.
+- make bootloader (MCUboot); цепочка KERNEL: make → make export → apps: mkimport.sh -z -x → make import → mkromfsimg.sh → make.
+- Прошивка make flash ESPTOOL_PORT=/dev/ttyUSB0 ESPTOOL_BINDIR=./.
+- Критерий: NSH отвечает по USB.
+Фаза 2 — сеть + Wi-Fi STA + BLE (п.1.3, 1.3.1)
+- Включить NET/TCP/sockets/ARP, Wi-Fi STA (SMP), DHCP-клиент, wapi; credentials UtopiaNet/utopia4815162342 в авто-инициализации (rc-скрипты ROMFS).
+- Включить BLE (CONFIG_WIRELESS_BLUETOOTH, ESP32-S3 BLE host/controller).
+- Критерий: ifconfig даёт IP по DHCP, плата пингуется.
+- ⚠️ Главный риск: Wi-Fi+BLE в KERNEL-режиме нестандартно (fallback на PROTECTED исключён по решению).
+Фаза 3 — dropbear SSH (п.4)
+- CONFIG_NETUTILS_DROPBEAR + crypto-зависимости (mbedtls), host-ключи, запуск демона.
+- Критерий: SSH-вход с хоста.
+Фаза 4 — приложение intercom (п.5)
+- CMake-проект intercom/ + toolchain-файл (xtensa-esp32s3-elf-g++, sysroot из nuttx-export).
+- Boost 1.93.0 кросс-сборка (b2, user-config.jam): libboost_system (+ headers).
+- Порядок: (а) простой C++ эхо → (б) boost::asio + корутины → (в) ELF в LittleFS-образ.
+- Критерий: ELF запускается через exec /data/intercom.
+Фаза 5 — интеграция и критерии успеха (п.6)
+- Монтирование /data (LittleFS) в rc.sysinit, автозапуск Wi-Fi + intercom.
+- 6.1 TCP-эхо с хоста (отправили пакет — получили ответ).
+- 6.2 SSH-вход с хоста.
+6. Структура новых файлов (всё в intercom/)
+intercom/
+├── CMakeLists.txt                     # приложение (echo, C++20 boost::asio)
+├── src/main.cpp
+├── scripts/build-nuttx-esp32s3.sh     # главный оркестратор
+└── lib/bash/packages/
+    ├── nuttx.include.sh               # nuttx_build_setup_dependencies / configure / build / flash / checks
+    └── boost.include.sh               # сборка boost 1.93.0 под xtensa
+Скрипт использует готовые функции из lib/bash репозитория (os/config/fs/git/download/package_manager.include.sh), в стиле build-qemu-from-sources.sh.
+7. Ключевые риски
+1. Wi-Fi + BLE в KERNEL-режиме — нет готовой конфигурации, возможна глубокая отладка esp-wireless под WC/PMS/MMU.
+2. dropbear — тяжёлая зависимость, подгонка под SRAM/flash.
+3. boost::asio + корутины + исключения — размер ELF и coroutine-runtime под NuttX.
+4. MCUboot + KERNEL — загрузка большого образа из слота 4 МБ (линк-адреса, формат образа).
+5. TLS на xtensa — обязателен для libc++, нужно проверить поддержку.
+8. Критерии успеха
+- ✅ Отправили с хоста TCP-пакет на плату и получили ответ (работает intercom).
+- ✅ С хоста зашли на плату по SSH.
+
+
+Теперь всё ясно. Полная KERNEL-сборка требует цепочку: make → make export → (apps) make import → mkromfsimg → make. Я собирал только make (ядро), поэтому apps/romfs не пересобирались, и NSH init ELF остался stale. Выполню полную чистую цепочку (без Wi-Fi-фрагмента), чтобы получить корректный kernel+NSH.

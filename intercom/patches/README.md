@@ -1,0 +1,46 @@
+# Патчи NuttX для сборки KERNEL + Wi-Fi на ESP32-S3-DevKit (WROOM-2 N32R8)
+
+Цель: запустить Wi-Fi (STA) в режиме сборки **KERNEL** (`CONFIG_BUILD_KERNEL=y`)
+на ESP32-S3. Базис — конфигурация `esp32s3-devkit:kernel_oct` (ветка `master`,
+коммит `a566134e`), тулчейн `xtensa-esp-elf-14.2.0_20241119` (GCC 14.2.0).
+
+В `master` режим KERNEL для ESP32-S3 есть, но готовой «KERNEL + Wi-Fi»
+конфигурации нет — Wi-Fi в NuttX штатно работает только во FLAT/PROTECTED.
+Ниже — минимальный набор правок, чтобы Wi-Fi-стек собрался и работал в KERNEL.
+
+## Файлы
+
+### `nuttx-esp32s3-kernel-wifi.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `libs/libc/tls/Kconfig` | Разрешает `CONFIG_TLS_TASK_NELEM` в KERNEL-режиме (убрано `depends on !BUILD_KERNEL`). Wi-Fi-драйверу нужен task-local storage (`task_tls_*`). |
+| `arch/xtensa/src/esp32s3/Make.defs` | Глобальный `-include esp_hal_heap.h` для всех исходников esp32s3 (чтобы `CONFIG_ESPRESSIF_*` доходили до HAL через `sdkconfig.h`), + подключение `esp32s3_kernel_psram.c`. |
+| `arch/xtensa/src/common/espressif/platform_include/esp_hal_heap.h` | Редирект `malloc/calloc/realloc/memalign/zalloc` → `heap_caps_*(MALLOC_CAP_SPIRAM)` в KERNEL-режиме (PSRAM-куча, а не пользовательская куча `pgalloc`). |
+| `arch/xtensa/src/common/espressif/Make.defs` | Подключение `esp_kheap.c` и `--wrap=free` в KERNEL-режиме. |
+| `arch/xtensa/src/common/espressif/esp_kheap.c` | (новый) `__wrap_free` → `heap_caps_free` (возврат в ту кучу, откуда был взят буфер). |
+| `arch/xtensa/src/common/espressif/esp_wireless.c` | PHY-калибровочные данные (`control_info`, `init_data_*`) → `heap_caps_malloc(MALLOC_CAP_SPIRAM)` (не DMA, можно в PSRAM). |
+| `arch/xtensa/src/esp32s3/Kconfig` | `select ARCH_HAVE_EXTRA_HEAPS if ARCH_ADDRENV` (чтобы `up_extraheaps_init` собирался). |
+| `arch/xtensa/src/esp32s3/esp32s3_kernel_psram.c/.h` | (новые) Отдельная PSRAM-куча ядра (регион PSRAM выше page pool) + `mm_initialize`/`mm_malloc`. |
+| `arch/xtensa/src/esp32s3/esp32s3_pgalloc.c` | Page pool уменьшается до `CONFIG_ARCH_PGPOOL_SIZE`; регион PSRAM **выше** пула остаётся замапленным и отдаётся ядру. |
+| `arch/xtensa/src/esp32s3/esp32s3_extraheaps.c` | Инициализация PSRAM-кучи в `up_extraheaps_init`. |
+
+### `esp-hal-3rdparty-kernel-wifi.patch` (применять к `esp-hal-3rdparty`, коммит `cf95a27f`)
+| Файл | Что делает |
+|---|---|
+| `nuttx/src/heap_caps.c` | Маршрутизация `heap_caps_malloc/calloc/realloc` non-DMA капабилити в PSRAM-кучу (`esp32s3_psram_*`); DMA (`MALLOC_CAP_DMA`) остаётся во внутренней SRAM (`kmm_*`). |
+
+## Порядок применения
+
+```bash
+# nuttx (master)
+cd nuttx && git apply intercom/patches/nuttx-esp32s3-kernel-wifi.patch
+
+# esp-hal-3rdparty (cf95a27f) — клонируется автоматически при сборке в
+# arch/xtensa/src/esp32s3/esp-hal-3rdparty; патч применяется туда вручную
+# либо автоматически в скрипте build-nuttx-esp32s3.sh.
+```
+
+## Конфиг
+
+Фрагмент `intercom/configs/esp32s3-kernel-wifi.frag` (сеть + Wi-Fi + PSRAM-куча)
+накладывается на `kernel_oct` через `cat фрагмент >> .config && make olddefconfig`.

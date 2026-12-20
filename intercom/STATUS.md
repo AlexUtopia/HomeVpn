@@ -1,0 +1,585 @@
+# NuttX + Wi-Fi на ESP32-S3-DevKit — статус
+
+Дата: 2026-12-19 (обновлено 2026-12-20)
+
+> **ТЕКУЩЕЕ РЕШЕНИЕ (2026-12-20):** KERNEL-режим **отложен** — Wi-Fi в KERNEL
+> упирается в глубокий баг windowed-ABI + WCL/PMS + user-heap (`PC=0xdeadbeef`,
+> корень сужен в §4.3). **Переходим на PROTECTED** (`esp32s3-devkit:knsh`,
+> `CONFIG_BUILD_PROTECTED=y`) — Wi-Fi/BLE там стандартнее. Всё дальнейшее — в
+> PROTECTED-режиме.
+
+## 1. Цель
+
+Собрать NuttX для платы **ESP32-S3-DevKit** (модуль **ESP32-S3-WROOM-2-N32R8**:
+octal flash 32 МБ + octal PSRAM 8 МБ) в режиме сборки **KERNEL**, с Wi-Fi (STA
+`UtopiaNet`), BLE, консолью NSH, SSH (dropbear) и отдельным ELF-приложением
+`intercom` (TCP-echo на C++20 + boost::asio + корутины).
+
+## 2. Окружение
+
+| Компонент | Значение |
+|---|---|
+| Плата / чип | `esp32s3-devkit`, `ESP32-S3-WROOM-2-N32R8V` (octal 32МБ + PSRAM 8МБ, BLE) |
+| Тулчейн | `xtensa-esp-elf-14.2.0_20241119` (GCC 14.2.0) → `/opt/src/xtensa-esp-elf-gcc` |
+| NuttX | `apache/nuttx` @ **master**, pinned-коммит `a566134e` |
+| nuttx-apps | `apache/nuttx-apps` @ **master**, pinned-коммит `f620266` |
+| esp-hal-3rdparty | коммит `cf95a27f` (клонируется при сборке) |
+| venv | `/opt/src/venv` (esptool 5.7.0, kconfiglib 14.1.0, pyserial) |
+| genromfs | собран из исходников → `/opt/src/host-tools/bin` |
+| Последовательный порт | `/dev/ttyUSB0` (CP210x), доступ через `sg dialout` |
+| Flash | 32 МБ, octal (`opi_str`), `-fm dio` при прошивке |
+
+> Тэг `nuttx-13.1.1` **не** содержит режим KERNEL для ESP32-S3 (конфиг
+> `kernel_oct` добавлен в `master` после релиза 13.1.1) — поэтому используется
+> `master`.
+
+## 3. Что уже работает
+
+### Фаза 1 — KERNEL + NSH ✅
+
+- Конфигурация `esp32s3-devkit:kernel_oct` (`CONFIG_BUILD_KERNEL=y`) собирается
+  и загружается.
+- **Полная цепочка KERNEL обязательна**: `make → make export → (apps) mkimport
+  -z -x → make import → mkromfsimg.sh → make`. Только `make` (ядро) **не**
+  пересобирает приложения и ROMFS: `/system/bin/init` (NSH) остаётся stale из
+  предыдущей сборки, и при несовпадении заголовков ядра/NSH NSH падает с
+  `cache fault / LoadStoreError` при обращении к неинициализированному
+  указателю в `nsh_vtbl_s` (симптом `EXCVADDR=0x80000000`).
+- NSH загружается как ELF из ROMFS и отвечает по UART (115200):
+  `NuttShell (NSH) NuttX-13.1.1`, `uname -a` → `... esp32s3-devkit`.
+- Плата прошивается через `make flash ESPTOOL_PORT=/dev/ttyUSB0`.
+- **`configure.sh -a` требует относительный путь** к apps (относительно каталога
+  nuttx, напр. `../nuttx-apps`), иначе `CONFIG_APPS_DIR` не прописывается и
+  Kconfig падает с `../apps/Kconfig not found`. Оркестратор
+  `scripts/build-nuttx-esp32s3.sh` → `nuttx_configure_kernel` это учитывает
+  (вычисляет `realpath --relative-to`).
+- **Переключение Wi-Fi on/off требует `make clean`** (или `distclean`): объектные
+  файлы esp-hal-3rdparty компилируются с `-include esp_hal_heap.h`, который
+  force-include'ит `nuttx/config.h`, но make **не** отслеживает этот include как
+  зависимость. При включении Wi-Fi после сборки без него `periph_ctrl.o` остаётся
+  stale (`CONFIG_ESP_WIFI_ENABLED=0` → `wifi_module_enable/disable` вырезаны) →
+  линковка падает с `undefined reference to wifi_module_enable/disable`.
+  `nuttx_configure_kernel` делает `make distclean`, поэтому штатный сценарий
+  (скрипт) эту проблему не воспроизводит.
+
+### Фаза 2 — Wi-Fi: сборка ✅, init ✅, NSH ❌ (корень сужен)
+
+Wi-Fi + сетевой стек **компилируется и линкуется** (требует патчей, см. §5).
+`ENOMEM` решён (`CONFIG_PTHREAD_MUTEX_TYPES`, см. §4). Wi-Fi **инициализируется**
+(`esp_wifi_init` проходит: PHY up, `net80211 rom version`, `wifi_init rx ba win`).
+Крах NSH `PC=0xdeadbeef` сужен до чувствительности к раскладке памяти
+(`INIT_STACKSIZE`/`DEFAULT_TASK_STACKSIZE`/`TLS_STACK_ALIGN`) — см. §4.3.
+
+### Диагностика OpenOCD/GDB (справочно)
+
+- OpenOCD: `-c "set ESP_ONLYCPU 1"` убирает таймаут CPU1 при `monitor reset halt`
+  (в KERNEL-сборке без SMP второе ядро в reset/stall).
+- В GDB: `set target-async off` обязателен, иначе `continue` не блокирует
+  (`Cannot execute this command while the target is running`).
+- Для flash/PSRAM использовать **только аппаратные** точки останова (`hb`), не
+  программные (`b`).
+
+## 4. Разобранные проблемы (решены)
+
+Два симптома, которые маскировались друг под друга:
+
+1. **`esp_wifi_init` → ENOMEM (-12 / `0x101`)** — это был **не** дефицит памяти.
+   Через GDB (пошаговый дизассемблер `esp_wifi_init_internal`) локализовано:
+   `CONFIG_PTHREAD_MUTEX_TYPES` был не задан → `pthread_mutexattr_settype(
+   PTHREAD_MUTEX_RECURSIVE)` возвращает `ENOSYS` → `esp_recursive_mutex_create()`
+   в адаптере NuttX возвращает `NULL` → Wi-Fi-блоб трактует `NULL` как
+   `ESP_ERR_NO_MEM` (`0x101`). **Фикс (1 строка): `CONFIG_PTHREAD_MUTEX_TYPES=y`**
+   → `esp_wifi_init_internal result=0x0`, очередь + Wi-Fi-таск созданы, PHY/net80211
+   поднялись. 0 отказов `kmm`/`heap_caps` на инициализации — память не при чём.
+
+2. **NSH (`/system/bin/init`) падал с `PC=deadbeef` / `EXCVADDR=0x80000000`**
+   после «Initialize the user heap» — это был **stale ROMFS**: `/system/bin/init`
+   (NSH ELF) оставался от предыдущей сборки, а ядро пересобиралось без
+   пересборки приложений. При несовпадении заголовков ядра и NSH, NSH читал
+   неинициализированный указатель из `nsh_vtbl_s`. **Фикс: полная цепочка
+   KERNEL** (см. §3): `make → make export → (apps) make import → mkromfsimg →
+   make`. Только `make` недостаточно.
+
+3. **NSH `PC=0xdeadbeef` ПРИ Wi-Fi — корень сужен, фикс НЕ завершён**.
+
+   На чистом `kernel_oct` (и с NET/RTC/TIMER/TLS, но без Wi-Fi) NSH работает.
+   При `CONFIG_ESPRESSIF_WIFI=y` NSH падал на «Initialize the user heap»:
+   ```
+   exec_module: Initialize the user heap (heapsize=524288)
+   pms_violation_isr: SIGSEGV (PMS) task /system/bin/init: PC=deadbeef
+   ```
+
+   **Наблюдения (эмпирически, полная цепочка на каждую итерацию):**
+   - `up_initial_state` задаёт init **валидный** стек (`base=0x3fcb4000`,
+     `SP=0x3fcb6000`), а SP/PC/PS замусориваются (`0xdeadbeef`) **позже**, на
+     возврате из syscall `pgalloc`→`kmm_malloc`.
+   - GDB-контекст (`regs=0x3fcb5d90`): `PC=0xdeadbeef`, `PS=0xdeadbeef`,
+     `A1(SP)=0xdeadbeef`, но `A0=0x82c0386d` (валидный return в код init) —
+     **селективное** замусоривание (PC/PS/SP, но не A0).
+   - deadbeef происходит при **любом** размере стека init (8192 и 16384).
+     Прежний вывод «`INIT_STACKSIZE=16384` убирает deadbeef» был **ложным**:
+     там задача init просто не создавалась (`nxtask_init() failed: -22`).
+   - `-22` = `stack_size > TLS_MAXSTACK`: `exec_spawn` берёт
+     `attr.stacksize=CONFIG_INIT_STACKSIZE` → `task_spawn`→`nxtask_init` →
+     `stack_size > TLS_MAXSTACK(8192)` (из `TLS_LOG2_MAXSTACK=13`).
+   - Поднятие `TLS_LOG2_MAXSTACK=14` убирает `-22`, но **возвращает** deadbeef
+     (меняется `TLS_STACK_ALIGN`); отключение `TLS_ALIGNED` → ранний краш.
+
+   **Вывод:** крах **чувствителен к раскладке памяти** — размер `.data/.bss`,
+   `INIT_STACKSIZE`/`DEFAULT_TASK_STACKSIZE`, `TLS_STACK_ALIGN`. Это **не**
+   переполнение стека. Google-диагноз: «100% классический признак аппаратного
+   конфликта кэша/MMU/PMS при переключении адресных пространств» (addrenv user↔
+   kernel в syscall), либо неинициализированный/невыровненный буфер в
+   PSRAM/cache. Ключевой нерешённый вопрос: почему `regs` содержит deadbeef в
+   PC/PS/SP, но валидный A0.
+
+   **GDB-разбор краха (контекст в `pms_violation_isr`, `context=0x3fcb9d90`):**
+   - Контекст сохранён на **ядровом стеке** init-задачи (внутр. SRAM), значит
+     async PMS-прерывание пришло, когда задача уже была в ядре (syscall), а не
+     в user-режиме.
+   - `regs[0..4]` = `PC=deadbeef, PS=deadbeef, A0=0x82c0386d, A1(SP)=deadbeef,
+     A2=1` — **селективно** замусорены PC/PS/SP, а A0/A2/A3/A8/A12 валидны
+     (`0x42c03560`, `0x82c0370d`, `0x82018544`=kmm_malloc).
+   - Порядок записи `exception_entry`: regs[3](SP), regs[1](PS), regs[0](PC)
+     пишутся **первыми** и все = deadbeef; regs[2](A0), regs[4](A2) — **позже**
+     и валидны. Т.е. `mov a0,sp`/`ps_excp_read`/`rsr EPC1` дали deadbeef, а
+     `rsr EXCSAVE1`/`a2` — валидны. Противоречие (SP=deadbeef ⇒ кадр должен быть
+     по `0xdead9eef`, а не `0x3fcb9d90`) ⇒ либо SP **был** мусором ещё до
+     прерывания, либо кадр перезаписан **после** сохранения (напр. spill-окон).
+   - `pms_violation_isr` = `0x40375864` (не сдвинулся); `_world1_window_underflow4`
+     = `0x40384c40`, `_window_underflow4` = `0x40374040`.
+
+   **Точное место краха (addr2line):** стартап init-задачи, цепочка
+   `_start` (crt0.c:186) → `atexit(exec_dtors)` → `atexit_register`
+   (lib_atexit.c:85) → `nxrmutex_lock` → `nxrmutex_is_hold` → `_SCHED_GETTID()`=
+   `gettid()` (**первый syscall**). Регистры окна: `A0`=return в `atexit`,
+   `A3`=`exec_dtors` (указатель-аргумент), `A8`=return в `atexit_register`,
+   `A12`=return в `kmm_malloc`. Т.е. крах в **первом syscall** задачи (регистрация
+   exit-деструктора в `atexit`, идёт до `main`).
+
+   **Сценарий «кадр перезаписан после сохранения» ПОДТВЕРЖДЁН:**
+   дизассемблер `_xtensa_level1_handler`: `or a0,a1,a1` (SP) → `addmi/addi`
+   (кадр 464 Б = `XCPTCONTEXT_SIZE`), `s32i a0,a1,12` пишет `regs[3]`=SP. Кадр по
+   `0x3fcb9d90` ⇒ pre-interrupt SP = `0x3fcb9f60` (валидный), но `regs[3]`=
+   `0xdeadbeef`. ⇒ `regs[0..1,3]` **перезаписаны после** `exception_entry`
+   (кандидат — `SPILL_ALL_WINDOWS` в `_xtensa_context_save`, единственный пишущий
+   в стек между save и `pms_violation_isr`).
+
+   **Гипотеза dcache (проверена, НЕ подтвердилась):** `esp32s3_addrenv.c`
+   использует `dcache_suspend(false)` (invalidate **без** writeback) в
+   `up_addrenv_select`/`up_addrenv_select_kernel`/`esp32s3_addrenv_mapnew`, что
+   выбрасывает «грязные» линии (window-spill в PSRAM-стек юзера). Замена на
+   `dcache_suspend(true)` **не убрала** deadbeef ⇒ кэш-когерентность не корень.
+
+   **Google-диагноз (уточнённый контекст, вариант C):**
+   - `a12=return в kmm_malloc` (из idle) — **норма**: физ.регистры `AR[0..63]`
+     при context-switch не чистятся, только текущее окно `a0-a15` из `xcp->regs`.
+   - Краш: `SPILL_ALL_WINDOWS` при **первом syscall** выталкивает окна
+     `_start`/`atexit`, WindowOverflow пишет в base-save-area `[SP-16..SP-4]`/
+     `[SP..SP+15]` — а у `_start` начальный SP впритык к верху PSRAM-страницы
+     (нет «red zone») → **вложенное PMS-violation внутри WindowOverflow** →
+     повторный `exception_entry` (A1=0xdeadbeef) затирает `regs[0..3]`.
+   - **Фикс 1**: отступить 64–128 Б от верха user-стека (red zone).
+   - **Фикс 2**: перед первым входом в World 1 `WINDOWSTART = 1<<WINDOWBASE`
+     (не выталкивать фантомные окна idle с SP во внутр.SRAM).
+   - ⚠️ Оговорка: Google назвал **несуществующий** `esp32s3_addrenv_ustack.c`
+     (галлюцинация); реально стек = `UMM_MALLOC` в `xtensa_createstack.c`, а
+     `SPILL_ALL_WINDOWS` уже ставит `WINDOWSTART=1<<WINDOWBASE`. Оба фикса
+     требуют проверки по факту. Надо проверить: (а) real red-zone/base-save-area
+     над начальным SP; (б) WINDOWBASE SR vs PS.OWB=0 для новой задачи.
+
+   **Вариант B (WINDOWBASE/WINDOWSTART) — проверен, фикс НЕ найден:**
+   - GDB читает `windowbase`/`windowstart`/`psowb`/`pscallinc` через
+     `info all-registers`. На syscall: `windowbase=0xb`, `windowstart=0xa00`,
+     `psowb=0xb`, `pscallinc=0x2`.
+   - `up_initial_state`/`SYS_task_start` ставят `PS_OWB=0` («pretend call4'd»),
+     но **не** трогают `WINDOWBASE`/`WINDOWSTART` (SR ядра, общие между мирами,
+     не восстанавливаются `_xtensa_context_restore`/`rfe`) → новая задача
+     наследует `WINDOWBASE` ядра.
+   - **Фикс-1 (C, `SYS_task_start`): `wsr WINDOWBASE/WINDOWSTART`** → крах
+     сменился на `esp32s3_userfault_abort EXCVADDR=0xc4 PC=xtensa_swint:562`
+     (NULL-deref в `tcb->xcp.regs[REG_PS]`). Причина: сброс окна **посреди
+     C-кода** ломает собственное окно диспетчера. Откачен.
+   - **Фикс-2 (asm, `_xtensa_context_restore`): пересчёт WINDOWBASE=OWB+CALLINC**
+     → крах раньше, в `Idle_Task` (`WindowUnderflow12`, `CAUSE=0x1d`,
+     `A0=deadbeef`): `wsr WINDOWBASE` в call0-контексте ломает окно обработчика.
+     Откачен.
+   - **Вывод:** окно (WINDOWBASE/WINDOWSTART) **чувствительно** к изменению
+     (оба фикса меняли крах), но корректная точка/способ сброса не найдены —
+     сброс окна возможен только в тщательно подготовленном ассемблерном
+     контексте (как в spill-цикле), не «на лету». Корень глубже, чем простой
+     WINDOWBASE.
+
+   **ПЕРВОПРИЧИНА НАЙДЕНА (код-чек + GDB):** добавил в `_xtensa_context_save`
+   (после `SPILL_ALL_WINDOWS`) чек `break 0,0`, если `regs[0]`(PC) или
+   `regs[3]`(SP) == `0xdeadbeef`. Чек **сработал** (плата зависла на `break`,
+   до pms_violation). GDB на `0x40375599` (`break`): `a3=0xdeadbeef`(PC),
+   `a4=0xdeadbeef`(SP), кадр `0x3fcb9d90` = `deadbeef deadbeef 82c0386d
+   deadbeef` (PC/PS/SP=deadbeef, A0=atexit валиден).
+   ⇒ ~~`SPILL_ALL_WINDOWS` затирает `regs[0..1,3]`~~ — **ОПРОВЕРГНУТО**
+   (см. «Кадр испорчен ДО spill», ниже).
+
+   **КАДР ИСПОРЧЕН ДО SPILL (GDB на `break 1,0`, ПЕРЕД `SPILL_ALL_WINDOWS`):**
+   дамп кадра `0x3fcb9d90` **до** spill уже даёт `deadbeef deadbeef 82c0386d
+   deadbeef`. ⇒ `SPILL_ALL_WINDOWS` кадр **не** портит — он уже был испорчен на
+   входе в `_xtensa_context_save`. Т.е. прерванный код **уже выполнялся** с
+   `PC=deadbeef, PS=deadbeef, SP=deadbeef` (и `A0=atexit` валиден) — и именно
+   этот мусорный `PC` вызвал PMS-violation (прыжок на `0xdeadbeef`).
+
+   **Дамп 64 физ.регистров на `break 1,0` (чистая сборка):** в `ar0..ar63` **нет
+   ни одного `deadbeef`** (все значения валидны/0). Ранее увиденный `ar10=deadbeef`
+   был **артефактом моих же overflow-хуков** (`movi a2,0xdeadbeef` без
+   save/restore → протекал в регистровый файл; откачено). ⇒ мусорные
+   PC/PS/SP берутся **из памяти (STACK_COLOR)** через window-underflow, а не из
+   «призрак-окна» в регистрах.
+
+   **Underflow-хуки ядра (break 4/5/6) НЕ сработали** до `break 1,0` ⇒
+   **ни один ЯДРОВЫЙ (WORLD0) window-underflow не восстановил `a0=deadbeef`**.
+   Но underflow в **пользовательском (WORLD1)** контексте идёт через
+   `_world1_window_underflow*` (`0x40384c40`, `esp32s3_world1_vectors.S`), которые
+   хуками НЕ покрыты. **Гипотеза:** призрак загружается WORLD1-underflow'ом
+   (после возврата из syscall, `retw` в user-коде) из STACK_COLOR-области
+   user-стека — надо подтвердить хуком на WORLD1-векторах.
+
+   **Уточнение (анализ записи overflow):** overflow разливает **фантомное**
+   окно, у которого `a0,a1,a3 = deadbeef` (STACK_COLOR, никогда не писались),
+   а `a2 = atexit` (застарелый return из цепочки init). Т.е. разливается окно,
+   помеченное «живым» в `WINDOWSTART`, но физически не заполненное валидными
+   регистрами. Признак — **битый бит `WINDOWSTART`** (окно-призрак), скорее
+   всего оставленный первым `SPILL_ALL_WINDOWS` (при syscall) в связке
+   WORLD0/WORLD1 + `PS_UM=1` в spill.
+
+   **В работе:** добавил второй чек — перед `SPILL_ALL_WINDOWS` (после `addi
+   sp,sp,XCPTCONTEXT_SIZE`) захват `WINDOWSTART`→`a3`, `WINDOWBASE`→`a4`, и
+   `break 1,0`, если `old SP == 0x3fcb9f60` (кадр краха). Цель — увидеть
+   `WINDOWSTART` **до** spill и подтвердить/опровергнуть битый бит. НЕ собрано/
+   не проверено (на момент записи).
+
+   **БИТЫЙ БИТ ПОДТВЕРЖДЁН (GDB на `break 1,0` перед spill):**
+   `WINDOWSTART = 0x2b0` (биты 4,5,7,9), `WINDOWBASE = 0x9`. Перед spill — 4
+   «живых» окна: 9 (текущее, gettid-диспетчер), 7, 5 и **4**. Окно 4 — призрак:
+   регистры `[a0,a1,a2,a3]=[deadbeef,deadbeef,atexit,deadbeef]` (STACK_COLOR +
+   застарелый `atexit` из цепочки init). `SPILL_ALL_WINDOWS` разливает его
+   первым: overflow-вектор пишет в `[callee_SP-16..-4]`, `callee_SP`(окно 5) =
+   `0x3fcb9da0` — внутри кадра → запись попадает в `regs[0..3]`.
+   ⇒ ~~первый `SPILL_ALL_WINDOWS` (при syscall) оставил битый бит~~ — **ОПРОВЕРГНУТО**
+   (см. следующий абзац).
+
+   **ПЕРВЫЙ SPILL ЧИСТ (чек `break 2,0` = «`WINDOWSTART != 1<<WINDOWBASE`
+   после spill»):** переделал чек с `a1 < 0x3f000000` (неверно — syscall-кадр
+   во внутр.SRAM, а не в PSRAM) на прямое сравнение `WINDOWSTART == 1<<WINDOWBASE`
+   (`rsr WINDOWSTART/WINDOWBASE → ssl/sll → beq → break 2,0`). Запуск: `break 2,0`
+   (hw-breakpoint на `0x403755c9`) **не сработал** до `break 1,0` (кадр краха).
+   ⇒ **каждый `SPILL_ALL_WINDOWS` до кадра краха (включая первый, при syscall)
+   корректно схлопывал `WINDOWSTART` в `1<<WINDOWBASE`.** Битый бит НЕ оставляет
+   первый spill.
+
+   **Уточнение архитектуры (перепроверено):**
+   - Ядро И пользователь — **windowed ABI** (`__XTENSA_WINDOWED_ABI__=1`,
+     `XCHAL_NUM_AREGS=64`; `SPILL_ALL_WINDOWS` реально скомпилирован). Значит
+     ядро в syscall-обработке само создаёт окна через `call4/8/12` (overflow).
+   - **Векторы overflow/underflow в WORLD0 (`_window_overflow4`=0x40374000) и
+     WORLD1 (`_world1_window_overflow4`=0x40384c00) ПОБАЙТОВО ИДЕНТИЧНЫ**
+     (`s32e a0,a5,-16; s32e a1,a5,-12; s32e a2,a5,-8; s32e a3,a5,-4; rfwo`).
+     ⇒ версия «неверный overflow-вектор при `PS_UM=1`» **отпадает** — оба
+     разливают одинаково.
+
+   **Вывод (уточнённый):** призрак-окно 4 рождается **между** первым и вторым
+   spill — во время **ядровой** syscall-обработки (`pgalloc`→`kmm_malloc`,
+   windowed ABI), а не при первом spill. У призрака `SP` указывает в ядровый
+   кадр (`0x3fcb9da0`), а `a0/a1/a3=deadbeef` (STACK_COLOR), `a2=atexit`
+   (застарелый user-return) — т.е. окно либо underflow'нуто из
+   неинициализированного ядрового стека, либо `call`-переход на границе
+   user/kernel оставил регистры от user-окна. Следующий шаг — поймать момент
+   появления бита 4 в `WINDOWSTART` (окно 4 «оживает») между первым spill и
+   `break 1,0`, и понять, чей это overflow/underflow.
+
+   **Механизм порчи (анализ регистров призрака, cscope/objdump):**
+   - Призрак разливается overflow-вектором в `[callee_SP-16..-4]`, где
+     `callee_SP`(окно 5)=`0x3fcb9da0` = кадр+16 ⇒ запись попадает в
+     `regs[0..3]` кадра. Т.е. окно 5 (ядровое, `SP` в ядровый стек) — легитимно,
+     а разливаемое окно 4 несёт `[a0=deadbeef, a1=deadbeef, a2=atexit, a3=deadbeef]`.
+   - **`a0=deadbeef` не может дать `call4/8/12`** (call всегда пишет a0=return):
+     ⇒ окно 4 было **underflow'нуто** (восстановлено `l32e` из памяти), где
+     `[SP-16..SP-4]` = STACK_COLOR + один застарелый `atexit` в слоте a2.
+   - Т.е. корень — **window-UNDERFLOW читает неинициализированный ядровый стек**
+     (неверный `SP` у окна на границе user↔kernel), а не overflow-спилл.
+   - Syscall-путь идёт через `callx4` (`xtensa_dispatch_syscall`) и `call4`
+     (`CALL xtensa_irq_dispatch`), создавая окна; `SYS_task_start` ставит
+     `PS_CALLINC(1)` («pretend call4'd»). Кандидат на баг — рассогласование
+     `WINDOWBASE/SP` при этих переходах: окно user-задачи «оживает» в ядре со
+     смещённым `SP`, underflow подхватывает STACK_COLOR.
+
+   **Открытый вопрос для фикса:** где именно `SP` призрака-окна портится на
+   `0x3fcb9da0` (ядерный кадр) — в `xtensa_dispatch_syscall`/`xtensa_swint`
+   (SYS_syscall_return), в `_xtensa_context_restore` (пересчёт OWB+CALLINC), или
+   в `SYS_task_start` (`PS_CALLINC(1)` без сброса WINDOWBASE). Все три точки —
+   ассемблерные переходы user↔kernel, где `WINDOWSTART/WINDOWBASE/SP` должны
+   быть согласованы.
+
+   **ИТЕРАЦИЯ (WORLD1 + overflow-хуки; итог — окна НЕ виноваты в загрузке deadbeef):**
+   - Добавил хуки на **WORLD1**-underflow (`_world1_window_underflow4/8`,
+     `break 9/10` в свободном месте `.world1_vectors.text`) с проверкой
+     **и a0, и a1 (SP)** (`extui reg, aX, 30, 2; beqi reg, 3` — top-2 бита = 0b11
+     = диапазон `0xc..-0xf..`, куда попадает STACK_COLOR; `beqi` imm 4-битный,
+     поэтому проверка `30,2`+`=3`, а не `28,4`+`=13`).
+   - Переписал ядровые underflow-хуки (break 4/5) на ту же проверку a0+a1
+     (без `movi 0xdeadbeef`, без литеры). Overflow8/12-хуки (break 7/8) — тоже
+     `extui+beqi` по scratch-`a0` (call[j-1].sp), scratch = `a1` (free), **без**
+     протечки deadbeef (это был источник ложного `ar10=deadbeef`).
+   - **Результат: ни один хук не сработал** до `break 1,0`. ⇒ **ни window-underflow
+     (WORLD0/WORLD1, a0 и a1), ни overflow-scratch не загружают deadbeef.** Окна
+     в загрузке STACK_COLOR **не виноваты**.
+
+   **Полный дамп кадра `0x3fcb9d90` (break 1,0, 24 слова):**
+   `regs[0..3]` = `deadbeef deadbeef 82c0386d deadbeef` (PC/PS/A0/SP);
+   `regs[4..17]` (A2..A15) **валидны** (`1, 0x42c03560, 0, 0, 0x3fca4bd4,
+   0x3fcb6718, 0x82c0370d, 0x3fcb9f40, 0, 0x3fcaa428, 0x82018544, 0x3fcb9f10,
+   0x3fcae028, 0x1c`); `regs[18]`(SAR)=0xa; `regs[19..20]` (EXCCAUSE/EXCVADDR)=
+   `deadbeef` — но это **неинициализированные** поля (level-1 handler их не
+   пишет, стек был STACK_COLOR), не реальный cause.
+   ⇒ прерванный код: **только `SP`(a1)=deadbeef**, а `a0/a2..a15` валидны.
+   Окно с «дырявым» SP (при валидных остальных регистрах) — не полный
+   underflow-из-STACK_COLOR (тот дал бы мусор во всех a0..a3), а точечная
+   порча `SP`. `A0=0x82c0386d` — **user-адрес** (return в atexit) ⇒ прерывание
+   пришло в **USER-режиме**, а не в ядре (поправка к прежнему выводу «в ядре»).
+
+   **Синтез (сузили до WINDOWBASE/PS_OWB mismatch, Вариант B):** задача стартует
+   с `PS_OWB=0` («pretend call4'd из окна 0») и `PS_CALLINC(1)`, но
+   `WINDOWBASE` **наследуется** от ядра (не 0). Первый же `retw`/`entry` в
+   user-коде крутит окно от **неверного** базиса → окно «оживает» со смещённым
+   `SP` (точечно STACK_COLOR), дальше `retw`/`callx` прыгает на `0xdeadbeef`.
+   Фиксы Варианта B (`wsr WINDOWBASE` в C и в `_xtensa_context_restore`) уже
+   откачены как ломающие диспетчер; нужна точка сброса окна в чистом asm-
+   контексте (как в spill-цикле) перед `rfe` в задачу.
+
+   **ПРИМИРЕНИЕ с «SPILL_ALL_WINDOWS затирает кадр» (предыдущая находка НЕ
+   отменена):** `break 2,0` (WINDOWSTART==1<<WINDOWBASE) не срабатывает ⇒ spill
+   корректно схлопывает `WINDOWSTART`, **но** overflow при spill пишет окно в
+   `[callee_SP-16..-4]`, где `callee_SP` **смещён** (указывает внутрь кадра) —
+   т.е. spill пишет **мимо** (в кадр) при корректном `WINDOWSTART`. Эти два
+   факта НЕ противоречат друг другу. Итоговая цепочка:
+   WINDOWBASE/PS_OWB mismatch → окно со смещённым `SP` → `SPILL_ALL_WINDOWS`
+   разливает его в кадр (`regs[0..3]`=deadbeef) → возврат из syscall
+   (`exception_exit`+`rfe`) восстанавливает `PS/PC/SP`=deadbeef → прыжок на
+   `0xdeadbeef` → асинхронное PMS-violation.
+
+   **Уточнение про PMS-violation (`esp32s3_isolation.c:204-208`):** PMS-violation
+   **асинхронно** (в отличие от точных cache-attribute fault). `pms_violation_isr`
+   решает user/kernel по `regs[REG_PS] & PS_UM`; т.к. `regs[PS]` уже `deadbeef`,
+   бит PS_UM в мусоре **случайно =1** ⇒ лог «SIGSEGV (PMS) task init» — это
+   **артефакт** коррапченного PS, а не признак user-режима. Реальный режим
+   прерывания по этому дампу не определяется.
+
+   **Открытый вопрос (записано как загадка):** дамп кадра `0x3fcb9d90` на
+   `break 1,0` даёт `regs[3]`(SP)=deadbeef, хотя `a1`=0x3fcb9f60 ⇒ pre-interrupt
+   SP должен быть `0x3fcb9f60` (кадр по `0x3fcb9d90` = SP−464). Т.е. `regs[3]`
+   выглядит перезаписанным deadbeef'ом ДО spill — но между `exception_entry` и
+   `break 1,0` код regs[0..3] не пишет. Вероятно, это кадр **предыдущего**
+   syscall'а (gettid), уже испорченный его spill'ом, а не PMS-кадра; либо
+   вложенное исключение. Требует single-step для точного разрешения.
+
+   **ИТОГ верификации «бьётся ли WORLD1-underflow/overflow»:** временно сделал
+   WORLD1-uf4-хук **безусловным** (`break 9,0`), плюс добавил WORLD1-**overflow**
+   8/12-хуки (`break 11/12`, `extui+beqi` по scratch-`a0`=call[j-1].sp) — **ни
+   один не сработал** до `break 1,0`. ⇒ **user-цепочка
+   `_start→atexit→nxrmutex_lock→gettid` (4-5 окон) влезает в 16 окон БЕЗ
+   window-underflow/overflow** (цепочка только вперёд, `retw` до syscall нет).
+   Итого **НИ ОДИН window-exception (uf/of, WORLD0/WORLD1) не срабатывает** до
+   краха. Т.е. SP/PS/PC=deadbeef портятся **НЕ** окнами — а прямым write или
+   `rfe`/`exception_exit` при старте задачи из STACK_COLOR-кадра.
+
+   **Уточнение режима прерывания:** `A0=0x82c0386d` — валидный **user**-return
+   (в `atexit`), т.е. прерванный код был в **USER-режиме**, а не в ядре (поправка
+   к прежнему «в ядре»; кадр всегда на ядровом стеке, это не признак режима).
+   `pms_violation_isr` лог «SIGSEGV ... PC=deadbeef» — артефакт (PS_UM в
+   deadbeef-мусоре случайно=1). Т.е. крах — в user-коде, до/на первом syscall.
+
+   **ЗАДАЧА СТАРТУЕТ ЧИСТОЙ (GDB на user `_start` 0x42c03584):** `SP=0x3fcb9fc0`
+   (валиден), `PS=0x50020` = `WOE|CALLINC(1)|UM` (валиден), `WINDOWBASE=4`,
+   `WINDOWSTART=0x10` (=1<<4, **чисто, без битого бита**). ⇒ **старт задачи и
+   WINDOWSTART-миф о «битом бите» НЕ виноваты** — порча происходит **позже**, в
+   user-коде `_start→atexit→nxrmutex_lock→gettid`, при этом НИ ОДИН
+   window-exception не срабатывает (цепочка 4-5 окон влезает в 16). Т.е. SP/PS/PC
+   портит **прямой write** (или первый syscall entry/return) — требуется
+   single-step user-цепочки или watchpoint на `a1`(SP) для точного места.
+
+   **Локализация точки краха (hb на user-функции):** `_start`(0x42c03584,
+   SP=0x3fcb9fc0) → `atexit`(0x42c0385c, SP=0x3fcb9fa0) → `atexit_register`
+   (0x42c03704, SP=0x3fcb9f80) — все **чистые**; `nxrmutex_lock`(0x42c04b94)
+   **НЕ достигается**. ⇒ крах в `atexit_register` до `nxrmutex_lock`, в
+   `call8 task_get_info`(0x42c0370a) или null-чеках. `task_get_info` читает
+   `[sp & ~0x1fff]` (TLS base = `0x3fcb8000`) — а там **все нули** (task_info =
+   **NULL**). Т.е. TLS/task-info **не инициализирован** → `task_get_info` даёт
+   NULL → `atexit_register` возвращает ERROR. Прерванный `SP=0x3fcb9f60`
+   (= task_get_info после `entry a1,32`) ⇒ крах (прыжок на 0xdeadbeef) в
+   `task_get_info`/его `retw.n`. Связь с прежним «TLS-чувствительностью»
+   (§4.3): TLS_LOG2_MAXSTACK/TLS_ALIGNED меняют раскладку.
+
+   **ТОЧКА ПАДЕНИЯ (hb на `pms_violation_isr` 0x4037592c, ПРОПУСТИВ break 1,0/0,0):**
+   `pms_violation_isr(cpuint=94, context=0x3fcb9d90, arg=0)`. ⇒ **cpuint=94 =
+   `ETS_CACHE_CORE0_ACS_INTR_SOURCE`** (кэш-монитор access-mask, а не MMU-entry
+   `CACHE_IA`); **`context` = `0x3fcb9d90` — это ТОТ ЖЕ кадр, что ловит
+   `break 1,0`** (ядерный стек; прежнее «0x3fca2990/интеррапт-стек» — артефакт
+   глючного GDB-signature на чужом `break`, откачено). Регистры нарушения:
+   `EXTMEM_CACHE_ILG_INT_ST`(0x600C40E4)=0 → **«PMS» (refused)**, не «MMU-entry»;
+   `EXTMEM_CORE0_ACS_CACHE_INT_ST`(0x600C40F0) bit0 `IBUS_ACS_MSK_ICACHE` →
+   **FETCH (инструкция)**, упёршийся в icache access-mask. Итог: код прыгнул на
+   `0xdeadbeef`, instruction-fetch по нему запрещён кэш-монитором → PMS-irq.
+
+   **TLS/task-info НЕ инициализирован (GDB + код):** `task_get_info`
+   (libs/libc/tls/task_getinfo.c) = `tls_get_info()->tl_task`. В user-коде
+   `tls_get_info()` = `TLS_INFO(up_getsp())` = `(sp & ~0x1fff)` (TLS_ALIGNED).
+   Дамп `[0x3fcb8000]` (= `sp & ~0x1fff`) = **0 → `tl_task` = NULL**. Цепочка:
+   `tls_init_info` (sched/tls/tls_initinfo.c:77) ставит `tl_task =
+   tcb->group->tg_info`; `tg_info` ставится в `task_init_info`
+   (sched/tls/task_initinfo.c:133) через `group_zalloc(group, sizeof(task_info_s))`
+   (при `CONFIG_MM_KERNEL_HEAP`). ⇒ **`group_zalloc` не выделил `tg_info`** (или
+   user-heap не готов) → `tl_task=NULL`. `atexit`(0x42c0385c) → `call8
+   atexit_register`(0x42c0386a, ret=0x42c0386d=A0) → `call8 task_get_info` →
+   NULL → `atexit_register` возвращает ERROR (null-чек). Т.е. цепочка «чистая»
+   (нет краха в ней) — но `tg_info=NULL` и user-heap не готов указывают на
+   корень в **инициализации user-heap** (крах-сообщение «Initialize the user
+   heap» из §3). Связь прыжка на `0xdeadbeef` с этим — открытый вопрос.
+
+   **`task_get_info.retw.n` (hb на 0x42c15bd4) ЧИСТ:** на возврате `a0=0x82c0370d`
+   (return в atexit_register, валиден), `a1(sp)=0x3fcb9f40` (**валиден, НЕ
+   deadbeef**), `a2=0` (NULL), `wb=11 ws=0xab0`. ⇒ **прыжок на `0xdeadbeef`
+   происходит ПОСЛЕ возврата из `task_get_info`** (не в самом `retw.n`), и
+   `SP` на этом участке ещё валиден. Первый вызов `task_get_info` идёт на
+   `wb=11` (не из `atexit_register` на wb=7 — т.е. раньше его зовёт конструктор
+   `exec_ctors`/иная функция). Порча `SP/PS/PC→deadbeef` — дальше по цепочке.
+
+   **ИТОГ расследования (решено отложить, фикс не завершён).** Корень сужен
+   жёстко: крах = **FETCH-violation по `0xdeadbeef`** (кэш-монитор
+   `CACHE_CORE0_ACS`, cpuint=94, «PMS»/refused), прерванный код — `atexit`-цепочка
+   с `SP/PS/PC=deadbeef` (STACK_COLOR) при валидном `A0`; старт задачи и все
+   window-вектора (uf/of, WORLD0/WORLD1) **чисты**, окна не виноваты; `tl_task`/
+   `tg_info` = NULL (user-heap/task-info не готов). Это специфично **windowed-ABI +
+   WCL/PMS + user-heap в KERNEL-режиме** (раскладка-чувствительно). Граф пути
+   краха — [`docs/crash_path.svg`](docs/crash_path.svg) (исходник `docs/crash_path.dot`).
+   **Решение: KERNEL-режим отложен, переходим на PROTECTED** (`esp32s3-devkit:knsh`,
+   `CONFIG_BUILD_PROTECTED=y`) — см. §7/§9.
+
+   Исключено (проверено по одной причине за полную пересборку, не помогло):
+   `--wrap=free`+`esp_kheap.c` (рекурсия heap_caps_free), `TLS_TASK_NELEM`
+   (нужен Wi-Fi-адаптеру), RTC/TIMER (нужны), вырезка PSRAM (no-op),
+   `ARCH_KERNEL_STACKSIZE`/`ARCH_INTERRUPTSTACK`/`IDLETHREAD_STACKSIZE` (не те
+   стеки), наезд `.bss/.data` (`_sheap=0x3fca6010`, куча ~232 КБ до
+   `0x3FCE0000`), перекрытие `.iram1/.dram0`. `-include esp_hal_heap.h` вообще
+   **не применяется** (hal.mk `$(src)_CFLAGS` сломан — make-переменная не может
+   содержать `/`), но Wi-Fi init всё равно проходит.
+
+### Анализ памяти
+
+- Код ядра исполняется **XIP из flash** (iROM 617 КБ), в SRAM только 69 КБ IRAM
+  и 146 КБ `.data/.bss`.
+- Ядровая куча = внутренняя SRAM от `_sheap` (~`0x3fcca600`) до
+  `dram0_rtos_reserved_start` (`0x3FCE0000`) → **~86 КБ**.
+- Wi-Fi драйверу нужно ~90–100+ КБ (PHY-калибровка, DMA-буферы RX/TX,
+  структуры).
+- PSRAM 8 МБ в KERNEL-режиме — это **page pool** (кучи пользовательских
+  процессов); **DMA-буферы в PSRAM не бывают** (аппаратное ограничение).
+
+## 5. Сделанные правки (Wi-Fi в KERNEL; вырезка PSRAM отключена)
+
+Сохранены в `intercom/patches/`:
+
+- **`nuttx-esp32s3-kernel-wifi.patch`** (11 файлов):
+  - `libs/libc/tls/Kconfig` — разрешить `TLS_TASK_NELEM` в KERNEL (нужен
+    `task_tls_*` для Wi-Fi-адаптера).
+  - `esp32s3/Make.defs` — глобальный `-include esp_hal_heap.h` (чтобы
+    `CONFIG_ESPRESSIF_*` доходили до HAL) + новый файл PSRAM-кучи.
+  - `esp_hal_heap.h` — редирект `malloc/calloc/realloc/memalign/zalloc` →
+    `heap_caps_*(MALLOC_CAP_SPIRAM)`.
+  - `common/espressif/Make.defs` — подключение `esp_kheap.c` + `--wrap=free`
+    (в KERNEL-режиме).
+  - `esp_kheap.c` (новый) — `__wrap_free` → `heap_caps_free` (`--wrap=free`).
+  - `esp_wireless.c` — PHY-калибровочные данные → `heap_caps_malloc(SPIRAM)`.
+  - `esp32s3/Kconfig` — `select ARCH_HAVE_EXTRA_HEAPS if ARCH_ADDRENV`.
+  - `esp32s3_kernel_psram.c/.h` (новые) — отдельная PSRAM-куча ядра.
+  - `esp32s3_pgalloc.c` — page pool уменьшен до `CONFIG_ARCH_PGPOOL_SIZE`,
+    регион PSRAM **выше** пула остаётся замапленным для ядра.
+  - `esp32s3_extraheaps.c` — инициализация PSRAM-кучи.
+- **`esp-hal-3rdparty-kernel-wifi.patch`**:
+  - `nuttx/src/heap_caps.c` — маршрутизация non-DMA → PSRAM-куча, DMA → SRAM.
+
+Конфиг-фрагмент **`intercom/configs/esp32s3-kernel-wifi.frag`** (сеть + Wi-Fi +
+`CONFIG_PTHREAD_MUTEX_TYPES=y`, `CONFIG_MQ_MAXMSGSIZE=256`, RTC/TIMER, AMPDU=y).
+Вырезка 2 МБ PSRAM под ядро (`CONFIG_ARCH_PGPOOL_SIZE=6225920`) **не нужна**:
+инициализация Wi-Fi успешно проходит на внутренней SRAM (kmm, ~286 КБ свободных),
+поэтому `CONFIG_ARCH_PGPOOL_SIZE` оставлен как в `kernel_oct` (`8323072`), а код
+PSRAM-кучи (`esp32s3_kernel_psram.c`) остаётся dormant (no-op при size=0).
+
+## 6. ENOMEM — решение
+
+Причина найдена (см. §4): `CONFIG_PTHREAD_MUTEX_TYPES` не был задан →
+`esp_recursive_mutex_create()` возвращал `NULL` → блоб сообщал `ESP_ERR_NO_MEM`.
+Память и DMA-буферы ни при чём (0 отказов аллокаций). Фикс добавлен во фрагмент.
+
+## 7. Что ещё не сделано
+
+- **BLE** — драйверы не включались (план: после Wi-Fi).
+- **dropbear SSH** (Фаза 3) — не начат.
+- **Приложение `intercom`** (boost::asio, C++20) — исходник и CMake готовы,
+  кросс-сборка boost 1.93.0 не начата.
+- **libc++/exceptions/RTTI** — не включались (отложены до сборки приложения).
+- **Разметка flash MCUboot/OTA** — согласована, но не реализована (пока
+  Simple Boot).
+
+## 8. Деливераблы в репозитории (`intercom/`)
+
+```
+intercom/
+├── STATUS.md                              ← этот файл
+├── CMakeLists.txt                         # сборка приложения (CMake)
+├── src/main.cpp                           # TCP-echo: C++20 + boost::asio + корутины
+├── configs/esp32s3-kernel-wifi.frag       # фрагмент .config (сеть + Wi-Fi + PSRAM)
+├── patches/
+│   ├── README.md
+│   ├── nuttx-esp32s3-kernel-wifi.patch
+│   └── esp-hal-3rdparty-kernel-wifi.patch
+├── scripts/build-nuttx-esp32s3.sh         # оркестратор (использует lib/bash)
+└── lib/bash/packages/
+    ├── nuttx.include.sh
+    └── boost.include.sh
+```
+
+## 9. Следующие шаги (PROTECTED-режим)
+
+**KERNEL-режим отложен** (корень `PC=0xdeadbeef` в §4.3). Дальше — PROTECTED:
+
+1. Откатить дебаг-инструментацию в `/opt/src/nuttx` (window-хуки, `break 0/1/2`,
+   world1-хуки) — только дебаг-файлы.
+2. `./tools/configure.sh esp32s3-devkit:knsh` (`CONFIG_BUILD_PROTECTED=y`).
+3. Собрать+прошить PROTECTED+NSH, проверить `nsh>`.
+4. Накатить Wi-Fi STA (опции из `wifi`/`sta_softap`) + C++ (LIBCXX/LIBCXXABI/
+   EXCEPTION/RTTI/TLS) + BLE + dropbear — новый фрагмент
+   `esp32s3-protected-wifi.frag` (KERNEL-фрагмент/патчи в PROTECTED неприменимы).
+5. Далее по `target.txt` (Фазы 1–5): NSH → Wi-Fi STA + BLE → dropbear → intercom
+   (C++20/boost::asio) → интеграция (LittleFS, автозапуск).
+
+### Инструменты навигации по исходникам
+
+- ✅ `cscope` (база 115 МБ) и `ctags` (956k тегов) — сгенерированы в `/opt/src/nuttx`.
+- ✅ apt-пакеты установлены: `cscope universal-ctags cflow graphviz clangd ripgrep`.
+- ⚠️ `compile_commands.json` — `compiledb` даёт 0 записей (NuttX скрывает команды
+  `$(Q)`); `make -n -B V=1` выдаёт в основном `-M`-зависимости. Для clangd нужен
+  отдельный парсер реальных `-c`-команд (V=1 полной сборки). Не блокер — флаги
+  известны через `V=1`.
+
+## 10. Ключевые технические факты (справочно)
+
+- Код ядра — XIP из flash; ограничение — **данные** во внутренней SRAM (~416 КБ
+  всего, ~86 КБ свободно под кучу).
+- DMA ESP32-S3 не работает с PSRAM → DMA-буферы Wi-Fi только во внутренней SRAM.
+- В KERNEL-режиме PSRAM = page pool; вырезка 2 МБ PSRAM под ядро (Вариант B)
+  оказалась **не нужна** — Wi-Fi инициализируется на внутренней SRAM (kmm),
+  `CONFIG_ARCH_PGPOOL_SIZE` оставлен полным (`8323072`), код PSRAM-кучи dormant.
+- `ESP32S3_SPIRAM_COMMON_HEAP` в NuttX **запрещён** с Wi-Fi (`!ESPRESSIF_WIFI`)
+  — именно из-за DMA; поэтому сделана отдельная куча + маршрутизация по
+  капабилити.
+- `free` нельзя редиректить макросом (`m->free(m)` в wpa_supplicant) → сделан
+  `--wrap=free`.
+- Сброс платы для чтения лога: `DTR=False` (норм. загрузка) + импульс `RTS`
+  (EN); прошивка — `sg dialout -c "make flash ESPTOOL_PORT=/dev/ttyUSB0"`.

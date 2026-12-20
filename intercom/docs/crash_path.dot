@@ -1,0 +1,62 @@
+// Диагностический граф вызовов пути краха NSH PC=0xdeadbeef
+// ESP32-S3 KERNEL (windowed ABI), NuttX a566134e. Сгенерировано при разборе §4.3.
+digraph crash_path {
+  rankdir=TB;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10];
+
+  subgraph cluster_user {
+    label="USER (windowed ABI, WORLD1, PSRAM/внутр.SRAM)";
+    color="#a0c0ff";
+    n_start   [label="_start\ncrt0.c:186"];
+    n_atexit  [label="atexit(exec_dtors)"];
+    n_atreg   [label="atexit_register\nlib_atexit.c:85"];
+    n_mutex   [label="nxrmutex_lock → gettid()"];
+    n_malloc  [label="lib_malloc → malloc (stub)"];
+    n_syscall [label="syscall  ← граница user→kernel", shape=oval, fillcolor="#ffd0a0"];
+  }
+
+  subgraph cluster_kernel {
+    label="KERNEL (windowed ABI, WORLD0, внутр.SRAM)";
+    color="#c0ffc0";
+    n_uhandler [label="_xtensa_user_handler"];
+    n_shandler [label="_xtensa_syscall_handler\nexception_entry 1"];
+    n_ctxsave  [label="_xtensa_context_save\nSPILL_ALL_WINDOWS (1-й spill)", fillcolor="#ffffb0"];
+    n_dispatch [label="CALL xtensa_irq_dispatch (call4)"];
+    n_swint    [label="xtensa_swint\nSYS_task_start / dispatch"];
+    n_stub     [label="xtensa_dispatch_syscall (callx4)"];
+    n_pgalloc  [label="pgalloc → kmm_malloc", fillcolor="#ffc0c0"];
+  }
+
+  subgraph cluster_crash {
+    label="АСИНХРОННОЕ PMS-ПРЕРЫВАНИЕ (второй spill = крах)";
+    color="#ff8080";
+    n_pms      [label="pms_violation_isr\nexception_entry (2-й кадр)", fillcolor="#ffc0c0"];
+    n_ctxsave2 [label="_xtensa_context_save\nSPILL_ALL_WINDOWS (2-й spill)", fillcolor="#ff8080"];
+    n_corrupt  [label="призрак-окно 4 разливается\nв regs[0..3] кадра → PC/PS/SP=deadbeef", shape=octagon, fillcolor="#ff6060"];
+  }
+
+  n_start   -> n_atexit;
+  n_atexit  -> n_atreg;
+  n_atreg   -> n_mutex   [label="nxrmutex_lock"];
+  n_atreg   -> n_malloc;
+  n_malloc  -> n_syscall;
+  n_mutex   -> n_syscall [style=dashed, label="gettid (1-й syscall)"];
+  n_syscall -> n_uhandler;
+
+  n_uhandler -> n_shandler;
+  n_shandler -> n_ctxsave;
+  n_ctxsave  -> n_dispatch;
+  n_dispatch -> n_swint;
+  n_swint    -> n_stub;
+  n_stub     -> n_pgalloc;
+
+  n_pgalloc  -> n_pms [label="PMS interrupt\n(ядро в syscall)"];
+  n_pms      -> n_ctxsave2;
+  n_ctxsave2 -> n_corrupt;
+
+  // Ключевые выводы
+  n_ctxsave  -> n_note1 [style=invis];
+  n_note1 [label="1-й spill ЧИСТ: WINDOWSTART == 1<<WINDOWBASE\n(чек break 2,0 не сработал)", shape=note, fillcolor="#e0ffe0"];
+  n_corrupt  -> n_note2 [style=invis];
+  n_note2 [label="призрак-окно рождается МЕЖДУ spill'ами\n(underflow из неинициализ. ядрового стека)", shape=note, fillcolor="#ffe0e0"];
+}

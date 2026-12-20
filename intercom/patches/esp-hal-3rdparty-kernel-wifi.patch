@@ -1,0 +1,126 @@
+diff --git a/nuttx/src/heap_caps.c b/nuttx/src/heap_caps.c
+index e34abe30237..cfd611c29af 100644
+--- a/nuttx/src/heap_caps.c
++++ b/nuttx/src/heap_caps.c
+@@ -19,6 +19,7 @@
+ #include <malloc.h>
+ #include <syslog.h>
+ 
++#include <inttypes.h>
+ #include <nuttx/compiler.h>
+ #include <nuttx/kmalloc.h>
+ #include <nuttx/mm/mm.h>
+@@ -28,6 +29,10 @@
+ #  include "esp_retentionheap.h"
+ #endif
+ 
++#ifdef CONFIG_ESP32S3_SPIRAM
++#  include "esp32s3_kernel_psram.h"
++#endif
++
+ static esp_alloc_failed_hook_t alloc_failed_callback;
+ 
+ /****************************************************************************
+@@ -89,6 +94,27 @@ static bool esp_heap_caps_retention_caps_exact(uint32_t caps)
+ #  define esp_retentionheap_malloc_size(mem)          0
+ #endif
+ 
++/****************************************************************************
++ * Private Functions
++ ****************************************************************************/
++
++#ifdef CONFIG_ESP32S3_SPIRAM
++
++/* Whether an allocation with the given capabilities should come from the
++ * kernel's PSRAM heap rather than the internal-SRAM kernel heap.  DMA-capable
++ * memory must stay in internal SRAM (the ESP32-S3 DMA engines cannot reach
++ * external memory); everything else may live in PSRAM, and routing it there
++ * keeps the small internal-SRAM heap free for the DMA buffers the Wi-Fi
++ * driver needs.
++ */
++
++static inline bool esp_heap_caps_use_psram(uint32_t caps)
++{
++  return (caps & MALLOC_CAP_DMA) == 0;
++}
++
++#endif /* CONFIG_ESP32S3_SPIRAM */
++
+ /****************************************************************************
+  * Public Functions
+  ****************************************************************************/
+@@ -126,11 +152,29 @@ void *heap_caps_malloc(size_t size, uint32_t caps)
+     {
+       ptr = esp_retentionheap_malloc(size);
+     }
++#ifdef CONFIG_ESP32S3_SPIRAM
++  else if (esp_heap_caps_use_psram(caps))
++    {
++      ptr = esp32s3_psram_malloc(size);
++      if (ptr == NULL)
++        {
++          ptr = kmm_malloc(size);
++        }
++    }
++#endif
+   else
+     {
+       ptr = kmm_malloc(size);
+     }
+ 
++  if (ptr == NULL)
++    {
++      syslog(LOG_ERR,
++             "heap_caps_malloc FAILED: size=%zu caps=0x%" PRIx32
++             " caller=%p\n",
++             size, caps, __builtin_return_address(0));
++    }
++
+   if (ptr == NULL && alloc_failed_callback)
+     {
+       alloc_failed_callback(size, caps, __func__);
+@@ -161,6 +205,14 @@ void heap_caps_free(void *ptr)
+       return;
+     }
+ 
++#ifdef CONFIG_ESP32S3_SPIRAM
++  if (esp32s3_psram_heapmember(ptr))
++    {
++      esp32s3_psram_free(ptr);
++      return;
++    }
++#endif
++
+   /* Cross-heap-free instrumentation: in NuttX builds that have a distinct
+    * user heap (flat + CONFIG_MM_KERNEL_HEAP), heap_caps_calloc/malloc() go
+    * to the kernel heap via kmm_malloc().  If a pointer allocated with libc
+@@ -213,6 +265,12 @@ void *heap_caps_realloc(void *ptr, size_t size, uint32_t caps)
+ 
+       new_ptr = esp_retentionheap_realloc(ptr, size);
+     }
++#ifdef CONFIG_ESP32S3_SPIRAM
++  else if (esp32s3_psram_heapmember(ptr))
++    {
++      new_ptr = esp32s3_psram_realloc(ptr, size);
++    }
++#endif
+   else
+     {
+       new_ptr = kmm_realloc(ptr, size);
+@@ -243,6 +301,16 @@ void *heap_caps_calloc(size_t n, size_t size, uint32_t caps)
+     {
+       ptr = esp_retentionheap_calloc(n, size);
+     }
++#ifdef CONFIG_ESP32S3_SPIRAM
++  else if (esp_heap_caps_use_psram(caps))
++    {
++      ptr = esp32s3_psram_calloc(n, size);
++      if (ptr == NULL)
++        {
++          ptr = kmm_calloc(n, size);
++        }
++    }
++#endif
+   else
+     {
+       ptr = kmm_calloc(n, size);
