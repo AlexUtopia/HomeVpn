@@ -536,6 +536,7 @@ intercom/
 ├── src/main.cpp                           # TCP-echo: C++20 + boost::asio + корутины
 ├── configs/esp32s3-kernel-wifi.frag       # фрагмент .config (KERNEL: сеть + Wi-Fi + PSRAM)
 ├── configs/esp32s3-protected-base.frag    # фрагмент .config (PROTECTED: flash/PSRAM/Simple Boot)
+├── configs/esp32s3-protected-wifi.frag    # фрагмент .config (PROTECTED: Wi-Fi STA + сеть, PSRAM off)
 ├── patches/
 │   ├── README.md
 │   ├── nuttx-esp32s3-kernel-wifi.patch
@@ -560,6 +561,30 @@ intercom/
    `esp32s3-protected-wifi.frag` (KERNEL-фрагмент/патчи в PROTECTED неприменимы).
 5. Далее по `target.txt` (Фазы 1–5): NSH → Wi-Fi STA + BLE → dropbear → intercom
    (C++20/boost::asio) → интеграция (LittleFS, автозапуск).
+
+### Wi-Fi STA в PROTECTED — прогресс и найденные проблемы (2026-12-20)
+
+- **Сборка ✅**: `esp32s3-protected-wifi.frag` (Wi-Fi STA + сетевой стек из
+  эталона `ksta_softap`) компилируется/линкуется. Нужны `KERNEL_IMAGE_SIZE=
+  0x100000` + `KERNEL_RAM_SIZE=0x30000` (knsh задаёт 0x80000/0x10000 — KDROM/
+  KDRAM переполняются).
+- **Драйвер инициализируется ✅**: `wlan0` UP, MAC `68:b6:b3:3d:15:08`,
+  `wapi` работает, `ifconfig`/`free` отвечают.
+- **⚠️ PSRAM + Wi-Fi = hang**: с `ESP32S3_SPIRAM=y` загрузка вешается после
+  «total segments stored» → `rst:0x10 (RTCWDT_RTC_RST)` (цикл). Без PSRAM —
+  загружается. Это тот же класс проблемы, что KERNEL-режимный `deadbeef`
+  (§4.3): octal PSRAM + Wi-Fi на WROOM2N32R8V. В Wi-Fi-фрагменте PSRAM
+  отключён; повторное включение — отдельная задача (нужно для intercom-кучи).
+- **⚠️ Cross-heap free**: подключение STA (`wapi psk`/`essid`) заливает консоль
+  `heap_caps_free: ptr ... not in kernel heap (cross-heap free, caller=0x42...);
+  routing to free()`. Источник — `esp-hal-3rdparty/nuttx/src/heap_caps.c:177`
+  (инструментация `CONFIG_MM_KERNEL_HEAP`): user-код Wi-Fi аллоцирует через
+  `malloc()` (user-heap), а `heap_caps_free()` ждёт kernel-heap. Обработка
+  корректна (роутинг в `free()`), но шум заливает консоль. Нужен фикс
+  (аналог KERNEL-`esp_kheap.c`/`--wrap=free` или настройка heap-роутинга).
+
+**Следующий шаг (Wi-Fi):** разобраться с cross-heap free, довести STA-подключение
+до DHCP+ping, затем BLE / libc++ / dropbear.
 
 ### PROTECTED+NSH — что сделано (✅ 2026-12-20)
 
