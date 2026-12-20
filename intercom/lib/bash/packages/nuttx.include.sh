@@ -1,16 +1,20 @@
 #!/bin/bash
 
 # @file nuttx.include.sh
-# @brief Функции сборки NuttX (KERNEL) для ESP32-S3-DevKit (ESP32-S3-WROOM-2 N32R8)
+# @brief Функции сборки NuttX для ESP32-S3-DevKit (ESP32-S3-WROOM-2 N32R8)
 # @description
 # https://nuttx.apache.org/
 # https://github.com/apache/nuttx
 #
-# Валидировано на ESP32-S3-WROOM-2-N32R8V (32MB octal flash + 8MB PSRAM):
-#   - конфигурация esp32s3-devkit:kernel_oct (CONFIG_BUILD_KERNEL=y);
-#   - цепочка KERNEL: make -> make export -> (apps) mkimport -> make import
-#                     -> mkromfsimg -> make;
-#   - NSH загружается как ELF из ROMFS (/system/bin/init).
+# Актуальный режим — PROTECTED (esp32s3-devkit:knsh, CONFIG_BUILD_PROTECTED=y):
+#   - сборка одним `make` (2PASS: kernel + user image, без export/import/romfs);
+#   - NSH загружается из user-образа (nuttx_user.bin, flash @0x80000);
+#   - прошивка Simple Boot: 0x0 nuttx.bin + 0x80000 nuttx_user.bin.
+# Валидировано на ESP32-S3-WROOM-2-N32R8V (32MB octal flash + 8MB PSRAM).
+#
+# Режим KERNEL (esp32s3-devkit:kernel_oct) — отложен (см. STATUS.md §4.3);
+# функции *_kernel сохранены как чекпоинт (цепочка make -> export -> import
+# -> mkromfsimg -> make).
 #
 # Использует готовые функции из lib/bash репозитория HomeVpn.
 
@@ -175,6 +179,64 @@ function nuttx_build_kernel() {
     return 0
 }
 
+# @description Сконфигурировать NuttX (PROTECTED) и применить правки .config
+# Отличия от KERNEL: базис esp32s3-devkit:knsh, board-вариант WROOM2N32R8V,
+# Simple Boot вместо ESP-IDF bootloader (см. esp32s3-protected-base.frag).
+# @exitcode 0 успешно
+function nuttx_configure_protected() {
+    nuttx_export_path || return $?
+
+    pushd "${NUTTX_SRC_PATH}" || return $?
+
+    make distclean || true
+
+    # configure.sh -a ожидает путь относительно nuttx (см. nuttx_configure_kernel)
+    local APPS_DIR_REL
+    APPS_DIR_REL="$(realpath --relative-to="${NUTTX_SRC_PATH}" "${NUTTX_APPS_PATH}")" \
+        || return $?
+    ./tools/configure.sh -a "${APPS_DIR_REL}" "${NUTTX_BOARD_CONFIG}" || return $?
+
+    # Board-вариант: knsh по умолчанию WROOM1N4 -> WROOM2N32R8V (32MB octal + 8MB PSRAM).
+    # choice-опция — меняем sed'ом (kconfig-tweak из kconfig-frontends отсутствует).
+    sed -i 's/^CONFIG_ARCH_CHIP_ESP32S3WROOM1N4=y$/CONFIG_ARCH_CHIP_ESP32S3WROOM2N32R8V=y/' .config
+
+    # Host: sethost.sh требует kconfig-tweak (нет) — форсируем Linux.
+    sed -i 's/^CONFIG_HOST_MACOS=y$/CONFIG_HOST_LINUX=y/' .config
+    grep -q '^CONFIG_HOST_LINUX=y$' .config || echo 'CONFIG_HOST_LINUX=y' >> .config
+
+    # Базовый фрагмент PROTECTED (flash/PSRAM/Simple Boot) — всегда.
+    local PROTECTED_BASE_FRAG="${INTERCOM_ROOT}/configs/esp32s3-protected-base.frag"
+    if [[ -f "${PROTECTED_BASE_FRAG}" ]]; then
+        cat "${PROTECTED_BASE_FRAG}" >> .config
+    fi
+
+    # Доп. фрагмент (Wi-Fi/BLE/C++/dropbear) — опционально.
+    if [[ -n "${NUTTX_CONFIG_FRAGMENT:-}" && -f "${NUTTX_CONFIG_FRAGMENT}" ]]; then
+        cat "${NUTTX_CONFIG_FRAGMENT}" >> .config
+    fi
+
+    make olddefconfig || return $?
+
+    local COMMAND_CHAIN_RESULT=$?
+    popd
+    return ${COMMAND_CHAIN_RESULT}
+}
+
+# @description Собрать ядро PROTECTED + user-образ (NSH)
+# Один `make`: 2PASS-сборка даёт nuttx.bin (kernel) и nuttx_user.bin (user).
+# @exitcode 0 успешно
+function nuttx_build_protected() {
+    nuttx_export_path || return $?
+
+    pushd "${NUTTX_SRC_PATH}" || return $?
+
+    make -j"$(nproc --all)" || return $?
+
+    local COMMAND_CHAIN_RESULT=$?
+    popd
+    return ${COMMAND_CHAIN_RESULT}
+}
+
 # @description Прошить плату
 # @arg $1 string Порт (по умолчанию NUTTX_SERIAL_PORT)
 # @exitcode 0 успешно
@@ -218,4 +280,24 @@ while time.time() < end:
 ser.close()
 PYEOF
     return 0
+}
+
+# @description Проверить, что NSH поднялся: читает лог после сброса и ищет приглашение
+# @arg $1 string Порт (по умолчанию NUTTX_SERIAL_PORT)
+# @arg $2 string Секунды ожидания (по умолчанию 10)
+# @exitcode 0 если в логе встретился "nsh>"; 1 иначе
+function nuttx_serial_check() {
+    local PORT="${1:-${NUTTX_SERIAL_PORT}}"
+    local READ_SECONDS="${2:-10}"
+    local LOG
+
+    LOG="$(nuttx_serial_boot_log "${PORT}" "${READ_SECONDS}")" || return $?
+    printf '%s\n' "${LOG}"
+
+    if [[ "${LOG}" == *"nsh>"* ]]; then
+        echo "OK: NSH prompt detected."
+        return 0
+    fi
+    echo "FAIL: NSH prompt not detected." >&2
+    return 1
 }

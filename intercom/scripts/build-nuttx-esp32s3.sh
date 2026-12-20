@@ -1,10 +1,10 @@
 #!/bin/bash
 
 # @file build-nuttx-esp32s3.sh
-# @brief Собрать NuttX (KERNEL) для ESP32-S3-DevKit (WROOM-2 N32R8) + приложение intercom
+# @brief Собрать NuttX (PROTECTED) для ESP32-S3-DevKit (WROOM-2 N32R8) + приложение intercom
 # @description
-# Полный цикл: окружение -> тулчейн -> исходники -> конфигурация (KERNEL + C++20) ->
-# сборка ядра/приложений -> прошивка -> проверка.
+# Полный цикл: окружение -> тулчейн -> исходники -> конфигурация (PROTECTED + C++20) ->
+# сборка ядра/user-образа -> прошивка -> проверка.
 # Использует готовые функции из lib/bash репозитория и intercom/lib/bash/packages.
 
 
@@ -20,8 +20,10 @@ export NUTTX_APPS_PATH="/opt/src/nuttx-apps"
 export NUTTX_VENV_PATH="/opt/src/venv"
 export NUTTX_HOST_TOOLS_PATH="/opt/src/host-tools"
 export NUTTX_SERIAL_PORT="/dev/ttyUSB0"
-export NUTTX_BOARD_CONFIG="esp32s3-devkit:kernel_oct"
-export NUTTX_CONFIG_FRAGMENT="${INTERCOM_ROOT}/configs/esp32s3-kernel-wifi.frag"
+export NUTTX_BOARD_CONFIG="esp32s3-devkit:knsh"
+# Фрагмент Wi-Fi/BLE/C++/dropbear (Фаза 2+). Пока не создан — базовый PROTECTED
+# фрагмент (esp32s3-protected-base.frag) применяется nuttx_configure_protected автоматически.
+# export NUTTX_CONFIG_FRAGMENT="${INTERCOM_ROOT}/configs/esp32s3-protected-wifi.frag"
 
 export BOOST_SRC_PATH="/home/utopia/boost/src"
 export BOOST_BUILD_PATH="/home/utopia/boost/install"
@@ -47,10 +49,10 @@ function phase0_setup() {
     return 0
 }
 
-# @description Фаза 1: конфигурация KERNEL + C++ и сборка ядра
+# @description Фаза 1: конфигурация PROTECTED + C++ и сборка ядра/user-образа
 function phase1_build_kernel() {
-    nuttx_configure_kernel || return $?
-    nuttx_build_kernel || return $?
+    nuttx_configure_protected || return $?
+    nuttx_build_protected || return $?
     return 0
 }
 

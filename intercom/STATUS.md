@@ -4,9 +4,9 @@
 
 > **ТЕКУЩЕЕ РЕШЕНИЕ (2026-12-20):** KERNEL-режим **отложен** — Wi-Fi в KERNEL
 > упирается в глубокий баг windowed-ABI + WCL/PMS + user-heap (`PC=0xdeadbeef`,
-> корень сужен в §4.3). **Переходим на PROTECTED** (`esp32s3-devkit:knsh`,
-> `CONFIG_BUILD_PROTECTED=y`) — Wi-Fi/BLE там стандартнее. Всё дальнейшее — в
-> PROTECTED-режиме.
+> корень сужен в §4.3). **Переход на PROTECTED выполнен и работает**: NSH
+> загружается в `esp32s3-devkit:knsh` (`CONFIG_BUILD_PROTECTED=y`) на Simple Boot
+> (без 2nd-stage bootloader). Всё дальнейшее — в PROTECTED-режиме (см. §9).
 
 ## 1. Цель
 
@@ -534,7 +534,8 @@ intercom/
 ├── STATUS.md                              ← этот файл
 ├── CMakeLists.txt                         # сборка приложения (CMake)
 ├── src/main.cpp                           # TCP-echo: C++20 + boost::asio + корутины
-├── configs/esp32s3-kernel-wifi.frag       # фрагмент .config (сеть + Wi-Fi + PSRAM)
+├── configs/esp32s3-kernel-wifi.frag       # фрагмент .config (KERNEL: сеть + Wi-Fi + PSRAM)
+├── configs/esp32s3-protected-base.frag    # фрагмент .config (PROTECTED: flash/PSRAM/Simple Boot)
 ├── patches/
 │   ├── README.md
 │   ├── nuttx-esp32s3-kernel-wifi.patch
@@ -547,17 +548,44 @@ intercom/
 
 ## 9. Следующие шаги (PROTECTED-режим)
 
-**KERNEL-режим отложен** (корень `PC=0xdeadbeef` в §4.3). Дальше — PROTECTED:
+**KERNEL-режим отложен** (корень `PC=0xdeadbeef` в §4.3). Переход на PROTECTED
+**выполнен**: NSH загружается (см. ниже ✅). Дальше — Wi-Fi/BLE/dropbear/intercom.
 
-1. Откатить дебаг-инструментацию в `/opt/src/nuttx` (window-хуки, `break 0/1/2`,
+1. ✅ Откатить дебаг-инструментацию в `/opt/src/nuttx` (window-хуки, `break 0/1/2`,
    world1-хуки) — только дебаг-файлы.
-2. `./tools/configure.sh esp32s3-devkit:knsh` (`CONFIG_BUILD_PROTECTED=y`).
-3. Собрать+прошить PROTECTED+NSH, проверить `nsh>`.
+2. ✅ `./tools/configure.sh esp32s3-devkit:knsh` (`CONFIG_BUILD_PROTECTED=y`).
+3. ✅ Собрать+прошить PROTECTED+NSH, проверить `nsh>` — **работает** (2026-12-20).
 4. Накатить Wi-Fi STA (опции из `wifi`/`sta_softap`) + C++ (LIBCXX/LIBCXXABI/
    EXCEPTION/RTTI/TLS) + BLE + dropbear — новый фрагмент
    `esp32s3-protected-wifi.frag` (KERNEL-фрагмент/патчи в PROTECTED неприменимы).
 5. Далее по `target.txt` (Фазы 1–5): NSH → Wi-Fi STA + BLE → dropbear → intercom
    (C++20/boost::asio) → интеграция (LittleFS, автозапуск).
+
+### PROTECTED+NSH — что сделано (✅ 2026-12-20)
+
+- **Базис** `esp32s3-devkit:knsh`, board-вариант сменён на
+  `ARCH_CHIP_ESP32S3WROOM2N32R8V` (32 МБ octal flash + 8 МБ octal PSRAM).
+- **Flash/PSRAM**: `ESP32S3_FLASH_MODE_OCT`, `ESP32S3_SPIRAM`,
+  `ESP32S3_SPIRAM_MODE_OCT` (см. `configs/esp32s3-protected-base.frag`).
+- **Boot**: форсирован **Simple Boot** (`ESPRESSIF_SIMPLE_BOOT=y`,
+  `ESP32S3_APP_FORMAT_LEGACY=n`) — `knsh` по умолчанию включает LEGACY
+  (`default y if BUILD_PROTECTED`), что требует ESP-IDF bootloader. Проект
+  исторически использует Simple Boot (STATUS §7 «пока Simple Boot»), поэтому
+  bootloader не нужен: прошивка = `0x0 nuttx.bin` + `0x80000 nuttx_user.bin`.
+- **Сборка PROTECTED — один `make`** (2PASS: kernel + user-образ). Цепочка
+  `export → import → mkromfsimg` — только для KERNEL, в PROTECTED не нужна
+  (и не работает: `make import` в apps ломается на `-T$(LDNAME)` со
+  списком linker-скриптов и на дубликатах `g_builtin_count`).
+- **`kconfig-merge` отсутствует** (kconfig-frontends не установлен, root для apt
+  нет). PROTECTED-сборка вызывает его в `prebuild` (`tools/esp32s3/Config.mk`)
+  для подстановки `CONFIG_NUTTX_USERSPACE`. Сделан стаб
+  `/opt/src/host-tools/bin/kconfig-merge` (мержит `CONFIG_NUTTX_USERSPACE=…` в
+  `.config`).
+- **Итог**: `nsh>` отвечает, `uname -a` → `NuttX 13.1.1 … esp32s3-devkit`,
+  `free` → Umem ~281 КБ + Kmem ~49 КБ, `ps` → Idle_Task/init_main/sh.
+  Лог ROM-bootloader содержит «Octal Flash Mode Enabled» и
+  «SHA-256 comparison failed … Attempting to boot anyway» — последнее
+  штатно для Simple Boot (`--ram-only-header`, SHA-дайджест не добавляется).
 
 ### Инструменты навигации по исходникам
 
