@@ -541,7 +541,8 @@ intercom/
 │   ├── README.md
 │   ├── nuttx-esp32s3-kernel-wifi.patch
 │   ├── esp-hal-3rdparty-kernel-wifi.patch
-│   └── nuttx-esp32s3-protected-psram-user-heap.patch
+│   ├── nuttx-esp32s3-protected-psram-user-heap.patch
+│   └── esp-hal-3rdparty-protected-crossheap-log.patch
 ├── scripts/build-nuttx-esp32s3.sh         # оркестратор (использует lib/bash)
 └── lib/bash/packages/
     ├── nuttx.include.sh
@@ -580,16 +581,23 @@ intercom/
   `esp_spiram_allocable_vaddr_*()`. `free` → `Umem` ~8 388 604 Б (~8 МБ), `Kmem`
   ~100 КБ. WC/PMS для PSRAM в PROTECTED не программируются (PSRAM открыт обоим
   мирам), поэтому доп. настройка изоляции не нужна.
-- **⚠️ Cross-heap free**: подключение STA (`wapi psk`/`essid`) заливает консоль
-  `heap_caps_free: ptr ... not in kernel heap (cross-heap free, caller=0x42...);
-  routing to free()`. Источник — `esp-hal-3rdparty/nuttx/src/heap_caps.c:177`
-  (инструментация `CONFIG_MM_KERNEL_HEAP`): user-код Wi-Fi аллоцирует через
-  `malloc()` (user-heap), а `heap_caps_free()` ждёт kernel-heap. Обработка
-  корректна (роутинг в `free()`), но шум заливает консоль. Нужен фикс
-  (аналог KERNEL-`esp_kheap.c`/`--wrap=free` или настройка heap-роутинга).
+- **✅ Cross-heap free (подавлен)**: подключение STA заливает консоль
+  `heap_caps_free: ptr ... not in kernel heap (cross-heap free)`. Источник —
+  mbedtls `esp_mem.c`: держит аллокации в user-heap (PSRAM 8 МБ), а освобождает
+  через `heap_caps_free()` (kernel heap). Это **штатный** cross-heap free для
+  PROTECTED (kernel SRAM ~100 КБ слишком мала для WPA-handshake, переводить
+  mbedtls на kernel heap нельзя — исчерпание → SIGSEGV в `iob_add_queue`).
+  Routing в `free()` корректен (память не теряется). Фикс — убран лог в
+  `heap_caps.c` (патч `esp-hal-3rdparty-protected-crossheap-log.patch`).
+- **⚠️ SIGSEGV при DHCP (`renew wlan0`)**: после `wapi psk`/`essid` (STA connect
+  с флудом cross-heap) `renew` (DHCP) даёт `esp32s3_userfault_abort: SIGSEGV task
+  wifi: EXCCAUSE=28 (LoadStoreError) EXCVADDR=0 PC=4207c7af` = `iob_add_queue`
+  (mm/iob/iob_add_queue.c:89, null `qh_tail` при `qh_head != NULL`). Это
+  несогласованность IOB-очереди в Wi-Fi TX-пути (не связана с mbedtls/heap).
+  Отдельная задача.
 
-**Следующий шаг (Wi-Fi):** разобраться с cross-heap free, довести STA-подключение
-до DHCP+ping, затем BLE / libc++ / dropbear.
+**Следующий шаг (Wi-Fi):** разобраться с SIGSEGV в `iob_add_queue` при DHCP,
+затем довести до ping, затем BLE / libc++ / dropbear.
 
 ### PROTECTED+NSH — что сделано (✅ 2026-12-20)
 

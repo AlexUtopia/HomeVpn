@@ -222,14 +222,49 @@ function nuttx_configure_protected() {
     return ${COMMAND_CHAIN_RESULT}
 }
 
+# @description Применить наши esp-hal-3rdparty патчи (применяются ПОСЛЕ
+# make context, который сбрасывает esp-hal-3rdparty через git reset --hard).
+# @exitcode 0 успешно
+function nuttx_apply_esp_hal_patches() {
+    local ESP_HAL_PATH="${NUTTX_SRC_PATH}/arch/xtensa/src/esp32s3/esp-hal-3rdparty"
+    local ESP_HAL_PATCHES_DIR="${INTERCOM_ROOT}/patches"
+    local patch
+
+    if [[ ! -d "${ESP_HAL_PATH}" ]]; then
+        echo "WARN: esp-hal-3rdparty not found at ${ESP_HAL_PATH}" >&2
+        return 0
+    fi
+
+    for patch in "${ESP_HAL_PATCHES_DIR}"/esp-hal-3rdparty-*.patch; do
+        [[ -f "${patch}" ]] || continue
+        echo "Applying esp-hal-3rdparty patch: $(basename "${patch}")"
+        if ! git -C "${ESP_HAL_PATH}" apply --check "${patch}" 2>/dev/null; then
+            echo "  (already applied or does not apply cleanly — skipping)"
+            continue
+        fi
+        git -C "${ESP_HAL_PATH}" apply "${patch}" || return $?
+    done
+    return 0
+}
+
 # @description Собрать ядро PROTECTED + user-образ (NSH)
-# Один `make`: 2PASS-сборка даёт nuttx.bin (kernel) и nuttx_user.bin (user).
+# Два этапа: `make context` готовит esp-hal-3rdparty (checkout + внутренние
+# mbedtls-патчи), затем наши esp-hal-3rdparty патчи, затем полный `make`
+# (context пропускается, т.к. маркер .context уже свежий). Один `make` даёт
+# nuttx.bin (kernel) и nuttx_user.bin (user).
 # @exitcode 0 успешно
 function nuttx_build_protected() {
     nuttx_export_path || return $?
 
     pushd "${NUTTX_SRC_PATH}" || return $?
 
+    # Этап 1: подготовить esp-hal-3rdparty (git checkout + mbedtls-патчи).
+    make context || return $?
+
+    # Этап 2: применить наши esp-hal-3rdparty патчи (теряются при make context).
+    nuttx_apply_esp_hal_patches || return $?
+
+    # Этап 3: полная сборка (context уже выполнен).
     make -j"$(nproc --all)" || return $?
 
     local COMMAND_CHAIN_RESULT=$?

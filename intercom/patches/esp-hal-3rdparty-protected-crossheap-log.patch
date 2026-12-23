@@ -1,0 +1,30 @@
+diff --git a/nuttx/src/heap_caps.c b/nuttx/src/heap_caps.c
+index e34abe30237..b354f6477b8 100644
+--- a/nuttx/src/heap_caps.c
++++ b/nuttx/src/heap_caps.c
+@@ -166,17 +166,19 @@ void heap_caps_free(void *ptr)
+    * to the kernel heap via kmm_malloc().  If a pointer allocated with libc
+    * malloc() (user heap) ends up here, kmm_free() would hit the
+    * mm_heapmember() assertion in mm_free.c.  Detect this up front and
+-   * route the free to the correct heap, while loudly warning about it so
+-   * we can fix the offending allocation/free pair.
++   * route the free to the correct heap.
++   *
++   * In a PROTECTED build the mbedtls port (esp_mem.c) deliberately keeps its
++   * allocations on the user heap (the 8 MB PSRAM) because the kernel SRAM
++   * heap is too small for the WPA handshake; it then frees them via
++   * heap_caps_free().  That cross-heap free is expected and is routed to
++   * free() below without logging (it would flood the console on every
++   * handshake).
+    */
+ 
+ #ifdef CONFIG_MM_KERNEL_HEAP
+   if (!kmm_heapmember(ptr))
+     {
+-      syslog(LOG_ERR,
+-             "heap_caps_free: ptr %p not in kernel heap "
+-             "(cross-heap free, caller=%p); routing to free()\n",
+-             ptr, __builtin_return_address(0));
+       free(ptr);
+       return;
+     }

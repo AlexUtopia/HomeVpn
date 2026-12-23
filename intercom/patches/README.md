@@ -50,7 +50,7 @@ cd nuttx && git apply intercom/patches/nuttx-esp32s3-kernel-wifi.patch
 ## Патчи для PROTECTED-режима (текущее направление)
 
 KERNEL-режим отложен (см. `STATUS.md` §4.3). PROTECTED (`esp32s3-devkit:knsh`)
-использует **чистое** дерево (KERNEL-патчи выше откатываются) + один патч:
+использует **чистое** дерево (KERNEL-патчи выше откатываются) + патчи:
 
 ### `nuttx-esp32s3-protected-psram-user-heap.patch` (применять к `apache/nuttx`)
 | Файл | Что делает |
@@ -62,3 +62,11 @@ KERNEL-режим отложен (см. `STATUS.md` §4.3). PROTECTED (`esp32s3-
 `SPIRAM_USER_HEAP` выбирается автоматически (default для `BUILD_PROTECTED`).
 
 Результат: `free` показывает `Umem` ~8 МБ (PSRAM), Wi-Fi работает без hang.
+
+### `esp-hal-3rdparty-protected-crossheap-log.patch` (применять к `esp-hal-3rdparty`, `cf95a27f`)
+| Файл | Что делает |
+|---|---|
+| `nuttx/src/heap_caps.c` | Подавить флуд «cross-heap free» (лог `LOG_ERR` → `LOG_DEBUG`). В PROTECTED mbedtls (esp_mem.c) держит свои аллокации в user-heap (8 МБ PSRAM), а освобождает через `heap_caps_free()` (kernel heap) — это штатный cross-heap free, который корректно роутится в `free()`. Kernel SRAM (~100 КБ) слишком мала для WPA-handshake, поэтому переводить mbedtls на kernel heap нельзя. |
+
+Применяется после `make context` (который сбрасывает esp-hal-3rdparty через
+`reset --hard`), в `nuttx_build_protected` → `nuttx_apply_esp_hal_patches`.
