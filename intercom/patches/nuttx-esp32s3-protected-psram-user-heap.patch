@@ -1,0 +1,31 @@
+diff --git a/arch/xtensa/src/esp32s3/esp32s3_allocateheap.c b/arch/xtensa/src/esp32s3/esp32s3_allocateheap.c
+index f7d9db5bf1..fb93a9cff3 100644
+--- a/arch/xtensa/src/esp32s3/esp32s3_allocateheap.c
++++ b/arch/xtensa/src/esp32s3/esp32s3_allocateheap.c
+@@ -90,6 +90,18 @@ void up_allocate_heap(void **heap_start, size_t *heap_size)
+ 
+ #ifdef CONFIG_MM_KERNEL_HEAP
+ #  ifdef CONFIG_BUILD_PROTECTED
++#    ifdef CONFIG_ESP32S3_SPIRAM_USER_HEAP
++  /* The user heap lives in the external PSRAM (the "Separated userspace
++   * heap" mode).  The PSRAM is mapped into the cached external-data window
++   * at SOC_EXTRAM_DATA_LOW and is left open to both worlds in a PROTECTED
++   * build (the WC/PMS registers for the PSRAM are not programmed there), so
++   * user code can reach it directly.
++   */
++
++  ubase = (uintptr_t)esp_spiram_allocable_vaddr_start();
++  utop  = (uintptr_t)(esp_spiram_allocable_vaddr_end() -
++                      esp_himem_reserved_area_size());
++#    else
+   ubase = USERSPACE->us_dataend;
+ 
+   /* Align the heap top address to 256 bytes to match the PMS split address
+@@ -97,6 +109,7 @@ void up_allocate_heap(void **heap_start, size_t *heap_size)
+    */
+ 
+   utop  = ALIGN_DOWN(ets_rom_layout_p->dram0_rtos_reserved_start, 256);
++#    endif
+ 
+ #  elif defined(CONFIG_BUILD_KERNEL)
+   /* There is no single user heap in a kernel build:  each task group grows

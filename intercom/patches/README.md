@@ -44,3 +44,21 @@ cd nuttx && git apply intercom/patches/nuttx-esp32s3-kernel-wifi.patch
 
 Фрагмент `intercom/configs/esp32s3-kernel-wifi.frag` (сеть + Wi-Fi + PSRAM-куча)
 накладывается на `kernel_oct` через `cat фрагмент >> .config && make olddefconfig`.
+
+---
+
+## Патчи для PROTECTED-режима (текущее направление)
+
+KERNEL-режим отложен (см. `STATUS.md` §4.3). PROTECTED (`esp32s3-devkit:knsh`)
+использует **чистое** дерево (KERNEL-патчи выше откатываются) + один патч:
+
+### `nuttx-esp32s3-protected-psram-user-heap.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `arch/xtensa/src/esp32s3/esp32s3_allocateheap.c` | В PROTECTED-ветке `up_allocate_heap` при `CONFIG_ESP32S3_SPIRAM_USER_HEAP` user-куча = диапазон `esp_spiram_allocable_vaddr_*()` (внешний PSRAM ~8 МБ), вместо внутренней SRAM. |
+
+Зависимость от конфига: `CONFIG_ESP32S3_SPIRAM=y` + `SPIRAM_MODE_OCT=y`
+(фрагменты `esp32s3-protected-base.frag` + `esp32s3-protected-wifi.frag`),
+`SPIRAM_USER_HEAP` выбирается автоматически (default для `BUILD_PROTECTED`).
+
+Результат: `free` показывает `Umem` ~8 МБ (PSRAM), Wi-Fi работает без hang.

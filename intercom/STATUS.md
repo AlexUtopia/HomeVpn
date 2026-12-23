@@ -540,7 +540,8 @@ intercom/
 ├── patches/
 │   ├── README.md
 │   ├── nuttx-esp32s3-kernel-wifi.patch
-│   └── esp-hal-3rdparty-kernel-wifi.patch
+│   ├── esp-hal-3rdparty-kernel-wifi.patch
+│   └── nuttx-esp32s3-protected-psram-user-heap.patch
 ├── scripts/build-nuttx-esp32s3.sh         # оркестратор (использует lib/bash)
 └── lib/bash/packages/
     ├── nuttx.include.sh
@@ -570,11 +571,15 @@ intercom/
   KDRAM переполняются).
 - **Драйвер инициализируется ✅**: `wlan0` UP, MAC `68:b6:b3:3d:15:08`,
   `wapi` работает, `ifconfig`/`free` отвечают.
-- **⚠️ PSRAM + Wi-Fi = hang**: с `ESP32S3_SPIRAM=y` загрузка вешается после
-  «total segments stored» → `rst:0x10 (RTCWDT_RTC_RST)` (цикл). Без PSRAM —
-  загружается. Это тот же класс проблемы, что KERNEL-режимный `deadbeef`
-  (§4.3): octal PSRAM + Wi-Fi на WROOM2N32R8V. В Wi-Fi-фрагменте PSRAM
-  отключён; повторное включение — отдельная задача (нужно для intercom-кучи).
+- **✅ PSRAM = user heap (8 МБ)**: hang PSRAM+Wi-Fi был вызван KERNEL-наработками
+  (`--wrap=free`/`esp_kheap.c`, `esp32s3_kernel_psram.c`, `phy_malloc→SPIRAM` в
+  `esp_wireless.c`). После их полного отката Wi-Fi и PSRAM работают вместе.
+  Реализация `SPIRAM_USER_HEAP` дописана в `esp32s3_allocateheap.c` (патч
+  `nuttx-esp32s3-protected-psram-user-heap.patch`): в PROTECTED-ветке
+  `up_allocate_heap` при `SPIRAM_USER_HEAP` user-куча = диапазон
+  `esp_spiram_allocable_vaddr_*()`. `free` → `Umem` ~8 388 604 Б (~8 МБ), `Kmem`
+  ~100 КБ. WC/PMS для PSRAM в PROTECTED не программируются (PSRAM открыт обоим
+  мирам), поэтому доп. настройка изоляции не нужна.
 - **⚠️ Cross-heap free**: подключение STA (`wapi psk`/`essid`) заливает консоль
   `heap_caps_free: ptr ... not in kernel heap (cross-heap free, caller=0x42...);
   routing to free()`. Источник — `esp-hal-3rdparty/nuttx/src/heap_caps.c:177`

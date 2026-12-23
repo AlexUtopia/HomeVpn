@@ -1,5 +1,5 @@
 diff --git a/arch/xtensa/src/common/espressif/Make.defs b/arch/xtensa/src/common/espressif/Make.defs
-index 57d8dad6a2..46f564f190 100644
+index 57d8dad6a2..8b079751f5 100644
 --- a/arch/xtensa/src/common/espressif/Make.defs
 +++ b/arch/xtensa/src/common/espressif/Make.defs
 @@ -116,6 +116,14 @@ endif
@@ -8,8 +8,8 @@ index 57d8dad6a2..46f564f190 100644
  CHIP_CSRCS += esp_wifi_utils.c
 +ifeq ($(CONFIG_BUILD_KERNEL),y)
 +# In a KERNEL build, redirect the HAL's free() calls to the kernel heap via
-+# the linker so they pair with the kmm_malloc() that esp_hal_heap.h routes
-+# malloc() to.  (A preprocessor macro can't be used: `free` is a common
++# the linker so they pair with the heap_caps_malloc() that esp_hal_heap.h
++# routes malloc() to.  (A preprocessor macro can't be used: `free` is a common
 +# struct member name, e.g. `m->free(m)`.)
 +CHIP_CSRCS += esp_kheap.c
 +LDFLAGS += --wrap=free
@@ -17,6 +17,26 @@ index 57d8dad6a2..46f564f190 100644
  ifeq ($(CONFIG_ESPRESSIF_WIFI),y)
  CHIP_CSRCS += esp_wifi_event_handler.c
  CHIP_CSRCS += esp_wlan_netdev.c
+diff --git a/arch/xtensa/src/common/espressif/Wireless.mk b/arch/xtensa/src/common/espressif/Wireless.mk
+index 2cab205f30..71b657e9e0 100644
+--- a/arch/xtensa/src/common/espressif/Wireless.mk
++++ b/arch/xtensa/src/common/espressif/Wireless.mk
+@@ -318,6 +318,15 @@ ifeq ($(CONFIG_ESPRESSIF_WIFI_BT_COEXIST),y)
+ CHIP_CSRCS += chip$(DELIM)$(ESP_HAL_3RDPARTY_REPO)$(DELIM)components$(DELIM)esp_coex$(DELIM)src$(DELIM)lib_printf.c
+ endif
+ 
++ifeq ($(CONFIG_MM_KERNEL_HEAP),y)
++  # The mbedtls / wpa_supplicant sources added above (via VPATH, so their .o
++  # have short names) are esp-hal-3rdparty code: route their malloc/calloc/...
++  # to the kernel heap (heap_caps_*) and expose CONFIG_ESPRESSIF_* to
++  # sdkconfig.h, exactly like hal.mk does for the components/ tree.
++  ESP_HAL_HEAP_H = $(TOPDIR)$(DELIM)arch$(DELIM)$(CONFIG_ARCH)$(DELIM)src$(DELIM)common$(DELIM)espressif$(DELIM)platform_include$(DELIM)esp_hal_heap.h
++  CFLAGS += -include $(ESP_HAL_HEAP_H)
++endif
++
+ endif
+ 
+ # Linker scripts
 diff --git a/arch/xtensa/src/common/espressif/esp_kheap.c b/arch/xtensa/src/common/espressif/esp_kheap.c
 new file mode 100644
 index 0000000000..52392a51f5
@@ -360,7 +380,7 @@ index e59d6aefd0..92554da203 100644
  
  config ESP32S3_SPI2
 diff --git a/arch/xtensa/src/esp32s3/Make.defs b/arch/xtensa/src/esp32s3/Make.defs
-index 6ff69105c3..334bff8105 100644
+index 6ff69105c3..0f7f29d89a 100644
 --- a/arch/xtensa/src/esp32s3/Make.defs
 +++ b/arch/xtensa/src/esp32s3/Make.defs
 @@ -170,6 +170,10 @@ ifeq ($(CONFIG_ESP32S3_SPIRAM),y)
@@ -374,23 +394,21 @@ index 6ff69105c3..334bff8105 100644
  ifeq ($(CONFIG_ESP32S3_SPIRAM_MODE_QUAD),y)
  CHIP_CSRCS += esp32s3_psram_quad.c
  endif
-@@ -283,6 +287,20 @@ ifneq ($(USE_NXTMPDIR_ESP_REPO_DIRECTLY),y)
+@@ -283,6 +287,18 @@ ifneq ($(USE_NXTMPDIR_ESP_REPO_DIRECTLY),y)
  	$(Q) git -C chip/$(ESP_HAL_3RDPARTY_REPO) checkout --quiet $(ESP_HAL_3RDPARTY_VERSION)
  endif
  
-+# Force-include the NuttX configuration for the esp-hal-3rdparty sources,
-+# which do not include <nuttx/config.h> themselves.  sdkconfig.h maps the
-+# CONFIG_ESPRESSIF_* symbols to the ESP-IDF CONFIG_* ones and needs them to be
-+# defined.  Previously this was only done via esp_hal_heap.h (gated on
-+# CONFIG_MM_KERNEL_HEAP), which broke KERNEL builds where CONFIG_ESPRESSIF_WIFI
-+# never reached the HAL and wifi_module_enable()/disable() were compiled out.
++# Force-include the NuttX configuration for the esp-hal-3rdparty sources is
++# done by hal.mk (ESP_HAL_HEAP_H / HAL_COMP_CSRCS): it adds -include
++# esp_hal_heap.h ONLY to the esp-hal-3rdparty component sources, so
++# sdkconfig.h sees CONFIG_ESPRESSIF_* and malloc/calloc/realloc/memalign are
++# routed to the kernel heap (heap_caps) in a KERNEL build.
 +#
-+# esp_hal_heap.h also routes the libc malloc/calloc/realloc/memalign/free to
-+# the kernel heap in a KERNEL build: the user heap is grown out of the PSRAM
-+# page pool by pgalloc() and cannot be used by kernel threads (no address
-+# environment).
-+
-+CFLAGS += -include $(TOPDIR)$(DELIM)arch$(DELIM)$(CONFIG_ARCH)$(DELIM)src$(DELIM)common$(DELIM)espressif$(DELIM)platform_include$(DELIM)esp_hal_heap.h
++# Do NOT add a global CFLAGS += -include esp_hal_heap.h here: it would also
++# reach the chip's own files (esp32s3_addrenv.c, esp32s3_pgalloc.c, ...) and
++# the malloc/calloc/realloc/memalign macros (plus sdkconfig.h) corrupt their
++# <stdlib.h> declarations / struct fields, crashing the init task with
++# PC=0xdeadbeef during "Initialize the user heap".
 +
  # Silent preprocessor warnings
  
@@ -653,6 +671,17 @@ index 4ff275ddc9..e9b0119ef4 100644
    }
  #endif
  
+diff --git a/arch/xtensa/src/esp32s3/hal.mk b/arch/xtensa/src/esp32s3/hal.mk
+index 29bf97bbd7..24a762ae5e 100644
+--- a/arch/xtensa/src/esp32s3/hal.mk
++++ b/arch/xtensa/src/esp32s3/hal.mk
+@@ -415,5 +415,5 @@ CFLAGS += ${DEFINE_PREFIX}ESP_PLATFORM=1
+ ifeq ($(CONFIG_MM_KERNEL_HEAP),y)
+   ESP_HAL_HEAP_H = $(TOPDIR)$(DELIM)arch$(DELIM)$(CONFIG_ARCH)$(DELIM)src$(DELIM)common$(DELIM)espressif$(DELIM)platform_include$(DELIM)esp_hal_heap.h
+   HAL_COMP_CSRCS = $(filter chip$(DELIM)$(ESP_HAL_3RDPARTY_REPO)$(DELIM)components$(DELIM)%,$(CHIP_CSRCS))
+-  $(foreach src,$(HAL_COMP_CSRCS),$(eval $(src)_CFLAGS += -include $(ESP_HAL_HEAP_H)))
++  $(foreach src,$(HAL_COMP_CSRCS),$(eval $(src:%.c=$(OBJEXT)): CFLAGS += -include $(ESP_HAL_HEAP_H)))
+ endif
 diff --git a/libs/libc/tls/Kconfig b/libs/libc/tls/Kconfig
 index 40561fdbe5..f8c169fa2c 100644
 --- a/libs/libc/tls/Kconfig

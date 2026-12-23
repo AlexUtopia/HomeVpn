@@ -12,11 +12,15 @@
 CONFIG_ESP32S3_KERNEL_IMAGE_SIZE=0x100000
 CONFIG_ESP32S3_KERNEL_RAM_SIZE=0x30000
 
-# --- PSRAM OFF (обязательно с Wi-Fi на WROOM2N32R8V) ---
-# База (esp32s3-protected-base.frag) включает octal PSRAM — для NSH это ок,
-# но с Wi-Fi PSRAM вешает загрузку (RTC WDT reset, цикл). Отключаем здесь.
-# PSRAM+Wi-Fi — отдельная задача (см. STATUS.md).
-# CONFIG_ESP32S3_SPIRAM is not set
+# --- PSRAM = userspace heap (отдельная user-куча) ---
+# База включает octal PSRAM (SPIRAM + SPIRAM_MODE_OCT). Здесь PSRAM работает
+# как user heap (CONFIG_ESP32S3_SPIRAM_USER_HEAP, default для BUILD_PROTECTED).
+# Реализация дописана в esp32s3_allocateheap.c (патч
+# nuttx-esp32s3-protected-psram-user-heap.patch).
+#
+# Раньше PSRAM+Wi-Fi вешал загрузку (RTC WDT reset) — причиной были KERNEL-
+# наработки (--wrap=free / esp32s3_kernel_psram / phy_malloc→SPIRAM). После их
+# отката Wi-Fi и PSRAM работают вместе: free показывает Umem ~8 МБ.
 
 # --- Wi-Fi driver (STA) ---
 CONFIG_ESPRESSIF_WIFI=y
