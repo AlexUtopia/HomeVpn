@@ -1,12 +1,15 @@
 #!/bin/bash
 
 # @file boost.include.sh
-# @brief Функции сборки Boost (1.93.0) под xtensa-esp32s3-elf (NuttX, POSIX-режим)
+# @brief Подготовка заголовков Boost (1.93.0) для boost::asio на NuttX
 # @description
 # https://www.boost.org/
-# Кросс-компиляция через b2 с user-config.jam. Собираем libboost_system
-# (нужна boost::asio для error_code). Корутины — C++20 asio::awaitable (без boost::context,
-# у которого нет Xtensa-порта).
+# Boost 1.93 для asio + system — ПОЛНОСТЬЮ header-only (libs/system и
+# libs/asio в build.jam объявлены как alias без compiled-источников). Поэтому
+# компиляция через b2 НЕ нужна: достаточно распаковать заголовки
+# (BOOST_SRC_PATH/boost/...), их берёт Makefile приложения через BOOST_INCDIR.
+# Корутины — C++20 asio::awaitable (без boost::context, у которого нет
+# Xtensa-порта).
 
 
 # @set BOOST_SRC_PATH string Путь до исходников boost
@@ -39,39 +42,16 @@ function boost_download() {
     return 0
 }
 
-# @description Собрать Boost (b2) для xtensa-esp32s3-elf
-# @exitcode 0 успешно
+# @description «Собрать» Boost для xtensa-esp32s3-elf (header-only — только проверка)
+# @description Boost 1.93 для asio + system не требует компиляции (header-only).
+# Функция оставлена как чекпоинт: если в будущем понадобится boost::context/
+# boost::thread (скомпилированные библиотеки), сюда вернётся кросс-сборка b2.
+# @exitcode 0 если заголовки boost доступны
 function boost_build() {
-    local BOOST_CXX_COMPILER="${NUTTX_TOOLCHAIN_PATH}/bin/xtensa-esp32s3-elf-g++"
-
-    pushd "${BOOST_SRC_PATH}" || return $?
-
-    # b2 (bootstrap) — собирается хост-компилятором
-    if [[ ! -x "./b2" ]]; then
-        ./bootstrap.sh --without-libraries=python || return $?
+    if [[ ! -f "${BOOST_SRC_PATH}/boost/asio.hpp" ]]; then
+        echo "ERROR: boost headers not found at ${BOOST_SRC_PATH}/boost" >&2
+        return 1
     fi
-
-    # user-config.jam для кросс-компиляции
-    local USER_CONFIG_PATH="${BOOST_SRC_PATH}/user-config.jam"
-    fs_create_file \
-        "using gcc : xtensa : ${BOOST_CXX_COMPILER} : <compileflags>-std=gnu++20 <cxxflags>-fcoroutines ;" \
-        "${USER_CONFIG_PATH}" "" "rewrite_if_exist" || return $?
-
-    ./b2 \
-        --user-config="${USER_CONFIG_PATH}" \
-        toolset=gcc-xtensa \
-        target-os=linux \
-        threadapi=pthread \
-        link=static \
-        runtime-link=static \
-        variant=release \
-        cxxflags="-std=gnu++20 -fcoroutines -fno-exceptions" \
-        --with-system \
-        --with-thread \
-        --prefix="${BOOST_BUILD_PATH}" \
-        -j"$(nproc --all)" \
-        install || return $?
-
-    popd
+    echo "boost: header-only (asio + system), no compilation needed"
     return 0
 }

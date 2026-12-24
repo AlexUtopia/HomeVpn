@@ -926,3 +926,53 @@ authorized_keys_dir); путь задаётся только через `pw_dir`
   **chown юзеру**, а не root (иначе `Permission denied`).
 - Права: `chown 1000:1000 /data/home/intercom{,.ssh,/authorized_keys}` +
   `chmod 700/700/600`. Для root аналогично с uid 0.
+
+## 15. Приложение intercom (✅ 2026-12-25)
+
+**Результат:** builtin-приложение `intercom` (C++20 + boost::asio + корутины)
+собирается, линкуется и работает: TCP echo на `:9000`, проверено текстом и
+бинарём (до 64 КБ), `ssh`/NSH не затронуты. OOT-ELF/`exec` сознательно отложен
+(нужен свой генератор user-space symtab — см. ниже).
+
+**Стек:** LLVM libc++ 21.1.8 + libc++abi + exceptions + RTTI + TLS, GCC 14.2
+(`-std=gnu++20 -fcoroutines`), boost 1.93 header-only (asio + system).
+
+**Файлы:**
+- `configs/esp32s3-cxx.frag` — C++-рантайм + `EXAMPLES_INTERCOM=y`
+  (`HAVE_CXX`, `LIBCXX`, `LIBCXXABI`, `CXX_EXCEPTION`, `CXX_RTTI`,
+  `TLS_NELEM=8`, `LIBC_MAX_EXITFUNS=8`). Добавлен в `NUTTX_CONFIG_FRAGMENT`.
+- `patches/nuttx-apps-intercom.patch` — новое приложение `examples/intercom/`
+  (Kconfig/Make.defs/Makefile/intercom_main.cxx).
+
+**Грабли (Xtensa + NuttX), всё решено:**
+- **`thread_local` → нативный TLS (THREADPTR) ≠ emutls.** GNU-тулчейн
+  xtensa генерит нативный TLS (`rur.threadptr`), а NuttX в PROTECTED user-образе
+  использует emutls (`CONFIG_TLS_EMUTLS`, без `CONFIG_SCHED_THREAD_LOCAL`),
+  поэтому THREADPTR=0 → SIGSEGV на `threadptr+0x8`. Boost.Asio использует
+  `thread_local` (`keyword_tss_ptr`) по умолчанию. Решение: `-DBOOST_ASIO_DISABLE_THREAD_KEYWORD_EXTENSION`
+  (asio → `posix_tss_ptr` = pthread-ключи).
+- **`pthread_key_create` лимитируется `CONFIG_TLS_NELEM`** (итерирует
+  `ta_tlsdtor[CONFIG_TLS_NELEM]`). При `TLS_NELEM=1` повторный ключ даёт EAGAIN →
+  исключение на этапе статической инициализации → крэш анвиндера. Решение:
+  `CONFIG_TLS_NELEM=8`.
+- **`CONFIG_SCHED_THREAD_LOCAL` НЕ подходит** (нативный TLS): `user-space.ld`
+  (PROTECTED user-образ) не содержит TLS-секций `.tdata/.tbss/_thread_local_start`,
+  они есть только в `esp32s3_sections.ld` (FLAT) и `kernel-space.ld` (ядро).
+- **Исключение внутри корутины → крэш xtensa DWARF-анвиндера** (`uw_update_context_1`,
+  `EXCVADDR=-12` — чтение `context->ra == 0` при размотке корутинного фрейма).
+  Решение: корутины используют error-code API asio (`redirect_error` + `use_awaitable`,
+  конструкция acceptor через `open/bind/listen` с `error_code`), а не бросают.
+- **`MAINSRC` C++-расширение — `.cxx`, не `.cpp`** (`CXXEXT ?= .cxx`); `main` в
+  builtin обязан быть `extern "C" int main(...)` (иначе манглится в
+  `_Z13intercom_mainiPPc` и не резолвится реестром).
+- **libc++ требует `LIBC_MAX_EXITFUNS > 0`** (иначе `atexit` не собирается,
+  undefined reference из `std::__1::system_category`). Значение `8`.
+
+**Ограничения (не критично):** под лавиной одновременных подключений часть
+получает RST — это лимит backlog (`CONFIG_NET_TCPBACKLOG_CONNS=8`), а не крэш.
+
+**Отложено (по решению):** OOT-ELF/`exec`-запуск. Причина: в PROTECTED-режиме
+`exec` резолвит символы через user-space таблицу, а штатный
+`CONFIG_EXECFUNCS_SYSTEM_SYMTAB` (libc/libm/syscall CSV) линкуется в ядро и
+падает на `undefined reference to strcasecmp/strchrnul/strncasecmp` (user-only
+функции). Нужен свой генератор symtab из `User.map`. См. §7.

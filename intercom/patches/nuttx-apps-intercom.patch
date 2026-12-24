@@ -1,0 +1,220 @@
+diff --git a/examples/intercom/Kconfig b/examples/intercom/Kconfig
+new file mode 100644
+index 000000000..5af7d8864
+--- /dev/null
++++ b/examples/intercom/Kconfig
+@@ -0,0 +1,32 @@
++config EXAMPLES_INTERCOM
++	tristate "intercom (C++20 + boost::asio TCP echo)"
++	default n
++	depends on HAVE_CXX && NET
++	---help---
++		Enable the intercom TCP echo server example.  Requires a C++
++		toolchain (HAVE_CXX), LLVM libc++ (LIBCXX) and exceptions
++		(CXX_EXCEPTION).  The program uses boost::asio (header-only)
++		with C++20 coroutines and listens on TCP port 9000.
++
++if EXAMPLES_INTERCOM
++
++config EXAMPLES_INTERCOM_PROGNAME
++	string "Program name"
++	default "intercom"
++	---help---
++		The name of the program that will be used when the NSH program
++		is installed.
++
++config EXAMPLES_INTERCOM_PRIORITY
++	int "intercom task priority"
++	default 100
++
++config EXAMPLES_INTERCOM_STACKSIZE
++	int "intercom stack size"
++	default 8192
++	---help---
++		The size of the task stack for the intercom program.  boost::asio
++		io_context and the coroutine machinery need a larger stack than
++		the default.
++
++endif
+diff --git a/examples/intercom/Make.defs b/examples/intercom/Make.defs
+new file mode 100644
+index 000000000..c79ed6bf1
+--- /dev/null
++++ b/examples/intercom/Make.defs
+@@ -0,0 +1,3 @@
++ifneq ($(CONFIG_EXAMPLES_INTERCOM),)
++CONFIGURED_APPS += $(APPDIR)/examples/intercom
++endif
+diff --git a/examples/intercom/Makefile b/examples/intercom/Makefile
+new file mode 100644
+index 000000000..57f4f1013
+--- /dev/null
++++ b/examples/intercom/Makefile
+@@ -0,0 +1,29 @@
++include $(APPDIR)/Make.defs
++
++PROGNAME  = $(CONFIG_EXAMPLES_INTERCOM_PROGNAME)
++PRIORITY  = $(CONFIG_EXAMPLES_INTERCOM_PRIORITY)
++STACKSIZE = $(CONFIG_EXAMPLES_INTERCOM_STACKSIZE)
++MODULE    = $(CONFIG_EXAMPLES_INTERCOM)
++
++MAINSRC = intercom_main.cxx
++
++# Boost 1.93 headers (header-only for asio + system; no compiled libs needed).
++BOOST_INCDIR ?= /home/utopia/boost/src
++
++CXXFLAGS += ${INCDIR_PREFIX}$(BOOST_INCDIR)
++# C++20 coroutines are experimental in GCC 14 and need an explicit flag.
++CXXFLAGS += -fcoroutines
++
++# NuttX provides POSIX threads, but boost::asio does not auto-detect them
++# (it keys off __unix__/_POSIX_THREADS which NuttX does not define).
++CXXFLAGS += -DBOOST_ASIO_HAS_PTHREADS
++# NuttX uses emulated TLS (CONFIG_TLS_EMUTLS); the GNU xtensa toolchain emits
++# native TLS (THREADPTR) for `thread_local`, but THREADPTR is not set up
++# (CONFIG_SCHED_THREAD_LOCAL is off) -> crash. Force asio to use pthread keys
++# (posix_tss_ptr) instead of the thread_local keyword.
++CXXFLAGS += -DBOOST_ASIO_DISABLE_THREAD_KEYWORD_EXTENSION
++# We use raw sockets, not socket streams; libc++ <streambuf> is incomplete
++# on NuttX, so drop the iostream-based socket streambuf support.
++CXXFLAGS += -DBOOST_ASIO_NO_IOSTREAM
++
++include $(APPDIR)/Application.mk
+diff --git a/examples/intercom/intercom_main.cxx b/examples/intercom/intercom_main.cxx
+new file mode 100644
+index 000000000..8120028f2
+--- /dev/null
++++ b/examples/intercom/intercom_main.cxx
+@@ -0,0 +1,132 @@
++//***************************************************************************
++// apps/examples/intercom/intercom_main.cxx
++//
++// intercom — TCP echo server for NuttX (ESP32-S3, PROTECTED build).
++//
++// C++20 + boost::asio (header-only) + coroutines (asio::awaitable / co_spawn).
++// Listens on TCP port 9000 and echoes every received byte back.
++//
++// Boost 1.93 is header-only for asio + system (no compiled libs needed).
++// Boost headers are picked up via BOOST_INCDIR in the Makefile.
++//
++// NOTE (NuttX/Xtensa portability):
++//   - Exceptions thrown *inside* a coroutine crash the xtensa DWARF unwinder
++//     (uw_update_context_1 reads context->ra == 0 when unwinding through a
++//     coroutine frame).  Therefore the coroutines below use the error-code
++//     form of asio (redirect_error + use_awaitable) instead of throwing.
++//   - thread_local is not usable: NuttX uses emulated TLS (CONFIG_TLS_EMUTLS)
++//     while the GNU xtensa toolchain emits native TLS (THREADPTR), which is
++//     never initialised in the protected user image.  The Makefile forces
++//     boost::asio to use pthread keys instead (posix_tss_ptr).
++//
++// Licensed to the Apache Software Foundation (ASF) under one or more
++// contributor license agreements.  See the NOTICE file distributed with
++// this work for additional information regarding copyright ownership.  The
++// ASF licenses this file to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance with the
++// License.  You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//
++//***************************************************************************
++
++#include <boost/asio.hpp>
++
++#include <cstdio>
++#include <exception>
++#include <utility>
++
++namespace asio = boost::asio;
++using asio::ip::tcp;
++
++namespace {
++
++constexpr unsigned short kListenPort = 9000;
++constexpr std::size_t kBufferSize = 1024;
++
++// Echo all incoming bytes back to the peer until the connection closes.
++// Uses error_code (not exceptions): a throw inside a coroutine crashes the
++// xtensa unwinder, so we carry errors explicitly.
++asio::awaitable<void> echo_session(tcp::socket socket) {
++  char data[kBufferSize];
++  boost::system::error_code ec;
++
++  for (;;) {
++    const std::size_t n = co_await socket.async_read_some(
++        asio::buffer(data, kBufferSize),
++        asio::redirect_error(asio::use_awaitable, ec));
++    if (ec) {
++      break;  // connection reset or other error
++    }
++    if (n == 0) {
++      break;  // orderly shutdown by the peer
++    }
++
++    co_await asio::async_write(socket, asio::buffer(data, n),
++                               asio::redirect_error(asio::use_awaitable, ec));
++    if (ec) {
++      break;
++    }
++  }
++}
++
++asio::awaitable<void> listener() {
++  const auto executor = co_await asio::this_coro::executor;
++  boost::system::error_code ec;
++
++  // Assemble the acceptor via the non-throwing open/bind/listen overloads:
++  // the (ex, endpoint) constructor throws, which crashes the xtensa unwinder
++  // when called inside a coroutine.
++  tcp::acceptor acceptor(executor);
++  acceptor.open(tcp::v4(), ec);
++  if (!ec) {
++    acceptor.set_option(tcp::acceptor::reuse_address(true), ec);
++  }
++  if (!ec) {
++    acceptor.bind(tcp::endpoint(tcp::v4(), kListenPort), ec);
++  }
++  if (!ec) {
++    acceptor.listen(asio::socket_base::max_listen_connections, ec);
++  }
++  if (ec) {
++    std::fprintf(stderr, "intercom: listen :%u failed: %s\n",
++                 kListenPort, ec.message().c_str());
++    co_return;
++  }
++  std::fprintf(stdout, "intercom: listening on TCP :%u\n", kListenPort);
++
++  for (;;) {
++    tcp::socket socket = co_await acceptor.async_accept(
++        asio::redirect_error(asio::use_awaitable, ec));
++    if (ec) {
++      std::fprintf(stderr, "intercom: accept failed: %s\n",
++                   ec.message().c_str());
++      continue;
++    }
++
++    asio::co_spawn(executor, echo_session(std::move(socket)), asio::detached);
++  }
++}
++
++}  // namespace
++
++extern "C" int main(int argc, char *argv[]) {
++  (void)argc;
++  (void)argv;
++
++  try {
++    asio::io_context io;
++    asio::co_spawn(io, listener(), asio::detached);
++    io.run();
++  } catch (const std::exception& e) {
++    std::fprintf(stderr, "intercom: fatal: %s\n", e.what());
++    return 1;
++  }
++  return 0;
++}

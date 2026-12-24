@@ -133,3 +133,23 @@ SSH по ed25519-ключу, парольная аутентификация о�
 
 > ⚠️ Парольная аутентификация отключена на этапе компиляции (без ключа войти
 > нельзя). Ключи первично загружаются по UART-консоли.
+
+### `nuttx-apps-intercom.patch` (применять к `apache/nuttx-apps`)
+Приложение `intercom` — builtin TCP echo (C++20 + boost::asio header-only +
+корутины). Порт `:9000`.
+
+| Файл | Что делает |
+|---|---|
+| `examples/intercom/Kconfig` | (новый) `EXAMPLES_INTERCOM` (tristate, `depends on HAVE_CXX && NET`), progname/priority/stacksize. |
+| `examples/intercom/Make.defs` | (новый) регистрация в `CONFIGURED_APPS`. |
+| `examples/intercom/Makefile` | (новый) `MAINSRC=intercom_main.cxx` + boost include + `-fcoroutines` + `-DBOOST_ASIO_HAS_PTHREADS -DBOOST_ASIO_DISABLE_THREAD_KEYWORD_EXTENSION -DBOOST_ASIO_NO_IOSTREAM`. |
+| `examples/intercom/intercom_main.cxx` | (новый) echo-сервер на `asio::awaitable`; error-code API (`redirect_error`), без бросания исключений в корутинах. |
+
+Конфиг-зависимости — в `configs/esp32s3-cxx.frag` (C++-рантайм + `EXAMPLES_INTERCOM=y`).
+Boost 1.93 **header-only** (asio + system не имеют compiled-источников), поэтому
+`boost_build` в `boost.include.sh` — no-op (нужны только заголовки из `BOOST_SRC_PATH`,
+их берёт Makefile через `BOOST_INCDIR`).
+
+> ⚠️ Почему не OOT-ELF/`exec`: в PROTECTED `exec` резолвит символы через user-space
+> таблицу; штатный `CONFIG_EXECFUNCS_SYSTEM_SYMTAB` линкуется в ядро и падает на
+> `strcasecmp/strchrnul/strncasecmp` (user-only). Решили собирать builtin.
