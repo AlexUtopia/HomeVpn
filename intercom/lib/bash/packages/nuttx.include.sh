@@ -6,7 +6,7 @@
 # https://nuttx.apache.org/
 # https://github.com/apache/nuttx
 #
-# Актуальный режим — PROTECTED (esp32s3-devkit:knsh, CONFIG_BUILD_PROTECTED=y):
+# Актуальный режим — PROTECTED (esp32s3-devkit:ksta_softap, CONFIG_BUILD_PROTECTED=y):
 #   - сборка одним `make` (2PASS: kernel + user image, без export/import/romfs);
 #   - NSH загружается из user-образа (nuttx_user.bin, flash @0x80000);
 #   - прошивка Simple Boot: 0x0 nuttx.bin + 0x80000 nuttx_user.bin.
@@ -180,8 +180,9 @@ function nuttx_build_kernel() {
 }
 
 # @description Сконфигурировать NuttX (PROTECTED) и применить правки .config
-# Отличия от KERNEL: базис esp32s3-devkit:knsh, board-вариант WROOM2N32R8V,
-# Simple Boot вместо ESP-IDF bootloader (см. esp32s3-protected-base.frag).
+# Базис esp32s3-devkit:ksta_softap (PROTECTED + Wi-Fi STA+SoftAP + сетевой стек),
+# поверх — board-вариант WROOM2N32R8V и Simple Boot вместо ESP-IDF bootloader
+# (см. esp32s3-n32r8v.frag).
 # @exitcode 0 успешно
 function nuttx_configure_protected() {
     nuttx_export_path || return $?
@@ -196,7 +197,7 @@ function nuttx_configure_protected() {
         || return $?
     ./tools/configure.sh -a "${APPS_DIR_REL}" "${NUTTX_BOARD_CONFIG}" || return $?
 
-    # Board-вариант: knsh по умолчанию WROOM1N4 -> WROOM2N32R8V (32MB octal + 8MB PSRAM).
+    # Board-вариант: ksta_softap по умолчанию WROOM1N4 -> WROOM2N32R8V (32MB octal + 8MB PSRAM).
     # choice-опция — меняем sed'ом (kconfig-tweak из kconfig-frontends отсутствует).
     sed -i 's/^CONFIG_ARCH_CHIP_ESP32S3WROOM1N4=y$/CONFIG_ARCH_CHIP_ESP32S3WROOM2N32R8V=y/' .config
 
@@ -204,8 +205,8 @@ function nuttx_configure_protected() {
     sed -i 's/^CONFIG_HOST_MACOS=y$/CONFIG_HOST_LINUX=y/' .config
     grep -q '^CONFIG_HOST_LINUX=y$' .config || echo 'CONFIG_HOST_LINUX=y' >> .config
 
-    # Базовый фрагмент PROTECTED (flash/PSRAM/Simple Boot) — всегда.
-    local PROTECTED_BASE_FRAG="${INTERCOM_ROOT}/configs/esp32s3-protected-base.frag"
+    # Фрагмент платы N32R8V (flash octal/PSRAM octal/Simple Boot) — всегда.
+    local PROTECTED_BASE_FRAG="${INTERCOM_ROOT}/configs/esp32s3-n32r8v.frag"
     if [[ -f "${PROTECTED_BASE_FRAG}" ]]; then
         cat "${PROTECTED_BASE_FRAG}" >> .config
     fi

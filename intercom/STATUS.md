@@ -535,8 +535,7 @@ intercom/
 ├── CMakeLists.txt                         # сборка приложения (CMake)
 ├── src/main.cpp                           # TCP-echo: C++20 + boost::asio + корутины
 ├── configs/esp32s3-kernel-wifi.frag       # фрагмент .config (KERNEL: сеть + Wi-Fi + PSRAM)
-├── configs/esp32s3-protected-base.frag    # фрагмент .config (PROTECTED: flash/PSRAM/Simple Boot)
-├── configs/esp32s3-protected-wifi.frag    # фрагмент .config (PROTECTED: Wi-Fi STA + сеть, PSRAM off)
+├── configs/esp32s3-n32r8v.frag            # фрагмент .config (плата N32R8V: flash/PSRAM octal + Simple Boot)
 ├── patches/
 │   ├── README.md
 │   ├── nuttx-esp32s3-kernel-wifi.patch
@@ -557,20 +556,23 @@ intercom/
 
 1. ✅ Откатить дебаг-инструментацию в `/opt/src/nuttx` (window-хуки, `break 0/1/2`,
    world1-хуки) — только дебаг-файлы.
-2. ✅ `./tools/configure.sh esp32s3-devkit:knsh` (`CONFIG_BUILD_PROTECTED=y`).
+2. ✅ `./tools/configure.sh esp32s3-devkit:ksta_softap` (`CONFIG_BUILD_PROTECTED=y`,
+   Wi-Fi STA+SoftAP + сетевой стек уже включены).
 3. ✅ Собрать+прошить PROTECTED+NSH, проверить `nsh>` — **работает** (2026-12-20).
-4. Накатить Wi-Fi STA (опции из `wifi`/`sta_softap`) + C++ (LIBCXX/LIBCXXABI/
-   EXCEPTION/RTTI/TLS) + BLE + dropbear — новый фрагмент
-   `esp32s3-protected-wifi.frag` (KERNEL-фрагмент/патчи в PROTECTED неприменимы).
+4. ✅ Wi-Fi STA работает (ksta_softap уже несёт Wi-Fi; поверх — фрагмент платы
+   `esp32s3-n32r8v.frag` + патчи `psram-user-heap` и `wlan-rx-done-usefree`).
+   Дальше: C++ (LIBCXX/LIBCXXABI/EXCEPTION/RTTI/TLS) + BLE + dropbear — отдельным
+   фрагментом `esp32s3-ble-cxx-dropbear.frag`.
 5. Далее по `target.txt` (Фазы 1–5): NSH → Wi-Fi STA + BLE → dropbear → intercom
    (C++20/boost::asio) → интеграция (LittleFS, автозапуск).
 
 ### Wi-Fi STA в PROTECTED — прогресс и найденные проблемы (2026-12-20)
 
-- **Сборка ✅**: `esp32s3-protected-wifi.frag` (Wi-Fi STA + сетевой стек из
-  эталона `ksta_softap`) компилируется/линкуется. Нужны `KERNEL_IMAGE_SIZE=
-  0x100000` + `KERNEL_RAM_SIZE=0x30000` (knsh задаёт 0x80000/0x10000 — KDROM/
-  KDRAM переполняются).
+- **Сборка ✅**: базис `ksta_softap` (PROTECTED + Wi-Fi STA+SoftAP + сетевой стек)
+  + фрагмент платы `esp32s3-n32r8v.frag` компилируется/линкуется. (Раньше, на
+  подходе `knsh` + `esp32s3-protected-wifi.frag`, требовались `KERNEL_IMAGE_SIZE=
+  0x100000` + `KERNEL_RAM_SIZE=0x30000` — knsh задаёт 0x80000/0x10000, KDROM/KDRAM
+  переполнялись; на ksta_softap эти значения уже в дефолте.)
 - **Драйвер инициализируется ✅**: `wlan0` UP, MAC `68:b6:b3:3d:15:08`,
   `wapi` работает, `ifconfig`/`free` отвечают.
 - **✅ PSRAM = user heap (8 МБ)**: hang PSRAM+Wi-Fi был вызван KERNEL-наработками
@@ -697,7 +699,7 @@ Wi-Fi STA работает. (Косметика: `wapi show` отдаёт `Flag:
 - **Базис** `esp32s3-devkit:knsh`, board-вариант сменён на
   `ARCH_CHIP_ESP32S3WROOM2N32R8V` (32 МБ octal flash + 8 МБ octal PSRAM).
 - **Flash/PSRAM**: `ESP32S3_FLASH_MODE_OCT`, `ESP32S3_SPIRAM`,
-  `ESP32S3_SPIRAM_MODE_OCT` (см. `configs/esp32s3-protected-base.frag`).
+  `ESP32S3_SPIRAM_MODE_OCT` (см. `configs/esp32s3-n32r8v.frag`).
 - **Boot**: форсирован **Simple Boot** (`ESPRESSIF_SIMPLE_BOOT=y`,
   `ESP32S3_APP_FORMAT_LEGACY=n`) — `knsh` по умолчанию включает LEGACY
   (`default y if BUILD_PROTECTED`), что требует ESP-IDF bootloader. Проект

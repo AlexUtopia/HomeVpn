@@ -20,10 +20,10 @@ export NUTTX_APPS_PATH="/opt/src/nuttx-apps"
 export NUTTX_VENV_PATH="/opt/src/venv"
 export NUTTX_HOST_TOOLS_PATH="/opt/src/host-tools"
 export NUTTX_SERIAL_PORT="/dev/ttyUSB0"
-export NUTTX_BOARD_CONFIG="esp32s3-devkit:knsh"
-# Фрагмент Wi-Fi/BLE/C++/dropbear (Фаза 2+). Пока не создан — базовый PROTECTED
-# фрагмент (esp32s3-protected-base.frag) применяется nuttx_configure_protected автоматически.
-# export NUTTX_CONFIG_FRAGMENT="${INTERCOM_ROOT}/configs/esp32s3-protected-wifi.frag"
+export NUTTX_BOARD_CONFIG="esp32s3-devkit:ksta_softap"
+# Фрагмент BLE/C++/dropbear (Фаза 2+). Пока не создан — фрагмент платы N32R8V
+# (esp32s3-n32r8v.frag) применяется nuttx_configure_protected автоматически.
+# export NUTTX_CONFIG_FRAGMENT="${INTERCOM_ROOT}/configs/esp32s3-ble-cxx-dropbear.frag"
 
 export BOOST_SRC_PATH="/home/utopia/boost/src"
 export BOOST_BUILD_PATH="/home/utopia/boost/install"
