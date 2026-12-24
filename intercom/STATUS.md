@@ -684,8 +684,11 @@ RXADD(head=3fcaa598, io_flink=0) → crash`.
 положительного возврата copyin), а `if (ret != OK && pkt != NULL)` →
 `if (ret < 0 && pkt != NULL)` (free только при реальной ошибке copyin).
 
-**Результат (✅ 2026-12-24):** `renew wlan0` не падает (SIGSEGV=0), DHCP получает
-`inet addr:10.0.0.2 / DRaddr:10.0.0.1 / Mask:255.255.255.0`. Wi-Fi STA работает.
+**Результат (✅ 2026-12-24):** `renew wlan0` не падает (SIGSEGV=0), DHCP выдаёт
+реальный лиз `inet addr:192.168.0.157 / DRaddr:192.168.0.1 / Mask:255.255.255.0`
+(заменил статический дефолт `10.0.0.2`), `ping 192.168.0.1` — 3/3 (time 0–10 мс).
+Wi-Fi STA работает. (Косметика: `wapi show` отдаёт `Flag: WAPI_ESSID_OFF` даже при
+установленном соединении — недочёт геттера `esp_wifi_sta_essid`, не влияет.)
 
 **Следующий шаг (Wi-Fi):** ping до `10.0.0.1`, затем BLE / libc++ / dropbear.
 
