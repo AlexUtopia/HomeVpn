@@ -19,6 +19,27 @@ index f36398088..b174e7942 100644
  	dropbear/src/svr-session.c \
  	dropbear/src/svr-service.c \
  	dropbear/src/svr-runopts.c \
+diff --git a/netutils/dropbear/dropbear_nshsession.c b/netutils/dropbear/dropbear_nshsession.c
+index 0af7e68ea..66f2ca04f 100644
+--- a/netutils/dropbear/dropbear_nshsession.c
++++ b/netutils/dropbear/dropbear_nshsession.c
+@@ -56,6 +56,16 @@ static int dropbear_nsh_main(int argc, FAR char *argv[])
+   FAR struct console_stdio_s *pstate;
+   int ret;
+ 
++  /* Run the session as the authenticated user: the daemon is root, so
++   * setgid/setuid can switch to the user's real uid/gid from /etc/passwd
++   * (root stays uid 0). */
++  if (setgid(ses.authstate.pw_gid) < 0 ||
++      setuid(ses.authstate.pw_uid) < 0)
++    {
++      dropbear_log(LOG_WARNING, "setuid to %d failed: %s",
++                   (int)ses.authstate.pw_uid, strerror(errno));
++    }
++
+   pstate = nsh_newconsole(true);
+   if (pstate == NULL)
+     {
 diff --git a/netutils/dropbear/port/localoptions.h b/netutils/dropbear/port/localoptions.h
 index 28ac5a3b5..328ca36c4 100644
 --- a/netutils/dropbear/port/localoptions.h
@@ -44,15 +65,66 @@ index 28ac5a3b5..328ca36c4 100644
  #define DROPBEAR_ECC_256 1
  #define DROPBEAR_ECC_384 0
 diff --git a/netutils/dropbear/port/nuttx_auth.c b/netutils/dropbear/port/nuttx_auth.c
-index 83becdcae..4eb5e11ff 100644
+index 83becdcae..fdd9e30a9 100644
 --- a/netutils/dropbear/port/nuttx_auth.c
 +++ b/netutils/dropbear/port/nuttx_auth.c
-@@ -27,7 +27,7 @@
+@@ -22,49 +22,26 @@
+ #include "dbutil.h"
  
- static struct passwd g_dropbear_pw;
- static char g_dropbear_name[64];
+ /****************************************************************************
+- * Private Data
+- ****************************************************************************/
+-
+-static struct passwd g_dropbear_pw;
+-static char g_dropbear_name[64];
 -static char g_dropbear_dir[] = "/";
-+static char g_dropbear_dir[] = "/data/home/intercom";
- static char g_dropbear_shell[] = "/bin/sh";
- static char g_dropbear_password_marker[] = "x";
+-static char g_dropbear_shell[] = "/bin/sh";
+-static char g_dropbear_password_marker[] = "x";
+-
+-/****************************************************************************
+- * Private Functions
++ * Public Functions
+  ****************************************************************************/
  
+-static FAR struct passwd *dropbear_fill_pw(FAR const char *name, uid_t uid)
+-{
+-  memset(&g_dropbear_pw, 0, sizeof(g_dropbear_pw));
+-
+-  snprintf(g_dropbear_name, sizeof(g_dropbear_name), "%s", name);
+-
+-  g_dropbear_pw.pw_uid = uid;
+-  g_dropbear_pw.pw_gid = 0;
+-  g_dropbear_pw.pw_name = g_dropbear_name;
+-  g_dropbear_pw.pw_passwd = g_dropbear_password_marker;
+-  g_dropbear_pw.pw_gecos = g_dropbear_name;
+-  g_dropbear_pw.pw_dir = g_dropbear_dir;
+-  g_dropbear_pw.pw_shell = g_dropbear_shell;
++/* nuttx_config.h renames getpwnam/getpwuid -> dropbear_getpwnam/getpwuid so
++ * the dropbear sources call these shims.  Undo the rename locally and
++ * delegate to NuttX's real getpwnam/getpwuid, which read the passwd file at
++ * CONFIG_LIBC_PASSWD_FILEPATH (/etc/passwd) and return each user's real
++ * uid/gid/home/shell. */
+ 
+-  return &g_dropbear_pw;
+-}
++#undef getpwnam
++#undef getpwuid
+ 
+ FAR struct passwd *dropbear_getpwuid(uid_t uid)
+ {
+-  return dropbear_fill_pw("root", uid);
++  return getpwuid(uid);
+ }
+ 
+ FAR struct passwd *dropbear_getpwnam(FAR const char *name)
+ {
+-  if (name == NULL || name[0] == '\0')
+-    {
+-      return NULL;
+-    }
+-
+-  return dropbear_fill_pw(name, 0);
++  return getpwnam(name);
+ }
+ 
+ /****************************************************************************

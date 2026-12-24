@@ -61,9 +61,10 @@ CONFIG_NETUTILS_DROPBEAR_PORT=22
 # Парольная аутентификация ОТКЛЮЧЕНА (только ключи): в патче
 # nuttx-apps-dropbear-pubkey.patch localoptions.h выставляет
 # DROPBEAR_SVR_PUBKEY_AUTH=1, DROPBEAR_SVR_PASSWORD_AUTH=0, DROPBEAR_ED25519=1.
-# authorized_keys: ~/.ssh/authorized_keys, где ~ = pw_dir = /data/home/intercom
-# (nuttx_auth.c). Права проверяются штатно (FS_PERMISSION, см. storage.frag):
-# chmod 700 /data/home/intercom{,.ssh} + chmod 600 authorized_keys.
+# authorized_keys: ~/.ssh/authorized_keys, где ~ = pw_dir юзера из /etc/passwd
+# (nuttx_auth.c -> NuttX getpwnam). root -> /data/home/root, intercom ->
+# /data/home/intercom. Права штатно (FS_PERMISSION): chmod 700 home/.ssh +
+# chmod 600 authorized_keys; homes должны быть chown соответствующему юзеру.
 
 # --- длинная командная строка (запись authorized_keys через echo) ---
 # ed25519-ключ (97 симв.) не влезает в дефолтный LINE_MAX=80; нужно >97 для
@@ -75,7 +76,9 @@ CONFIG_LINE_MAX=256
 # ключ переживает reboot (нет смены host-key, StrictHostKeyChecking не нужен).
 CONFIG_NETUTILS_DROPBEAR_HOSTKEY_PATH="/data/dropbear_ecdsa_host_key"
 
-# --- /etc/passwd НЕ генерируется ---
-# Парольная аутентификация отключена (DROPBEAR_SVR_PASSWORD_AUTH=0, только
-# ключи), поэтому root-пароль и генерация /etc/passwd не нужны. FSUTILS_PASSWD
-# остаётся (его требует Kconfig dropbear), но passwd_verify не вызывается.
+# --- /etc/passwd: статический файл (не mkpasswd) ---
+# Парольная аутентификация отключена, но /etc/passwd нужен для getpwnam —
+# чтобы dropbear брал реальные uid/gid/home каждого юзера. Файл запечён в
+# ROMFS /etc (board-патч nuttx-esp32s3-multiuser-passwd.patch), пароли — "x".
+CONFIG_LIBC_PASSWD_FILE=y
+CONFIG_LIBC_PASSWD_FILEPATH="/etc/passwd"

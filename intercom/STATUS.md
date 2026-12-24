@@ -868,8 +868,9 @@ ROM-версию) → undefined reference в `lfs_vfs.c`. Заменён руч�
   `DROPBEAR_ED25519=1`.
 - `Makefile`: в CSRCS добавлены `ed25519.c`, `gened25519.c`, `svr-authpubkey.c`
   (порт не компилировал их — undefined `svr_auth_pubkey`/`gen_ed25519_priv_key`).
-- `nuttx_auth.c`: `g_dropbear_dir` `/` → `/data/home/intercom` (authorized_keys
-  = `~/.ssh/authorized_keys` = `/data/home/intercom/.ssh/authorized_keys`).
+- `nuttx_auth.c`: `dropbear_getpwnam/getpwuid` → делегируют в NuttX `getpwnam`
+  (читает `/etc/passwd` через `CONFIG_LIBC_PASSWD_FILE`) — реальный uid/home
+  каждого юзера; `dropbear_nshsession.c`: `setgid`+`setuid` перед NSH-сессией.
 
 **Права authorized_keys — штатно (без заглушки).** Включены
 `CONFIG_SCHED_USER_IDENTITY` + `PSEUDOFS_ATTRIBUTES` + `FS_PERMISSION`
@@ -879,10 +880,10 @@ NSH `chmod` работает. dropbear проверяет права штатн�
 ключу ок; при 777 — `Permission denied (publickey)` (проверено). Заглушка
 `patch/0005-skip-pubkey-perm-check` **откачена**.
 
-**Ключ/каталог:** `/data/home/intercom/.ssh/authorized_keys` — подготовлен под
-**отдельного пользователя** (следующий шаг). Первичная загрузка — по UART:
-`echo "<pubkey>" > /data/home/intercom/.ssh/authorized_keys`. Для этого
-`CONFIG_LINE_MAX=256` (ed25519-ключ 97 симв. > дефолтных 80 — NSH режет строку).
+**Ключ/каталог:** у каждого юзера свой home + свой `authorized_keys` (см. §14).
+Первичная загрузка ключа — по UART:
+`echo "<pubkey>" > <home>/.ssh/authorized_keys`. Для этого `CONFIG_LINE_MAX=256`
+(ed25519-ключ 97 симв. > дефолтных 80 — NSH режет строку).
 
 **Грабли по пути:** `-A` в dropbear — опция `DROPBEAR_PLUGIN` (не
 authorized_keys_dir); путь задаётся только через `pw_dir`. `ssh-copy-id` не
@@ -891,5 +892,37 @@ authorized_keys_dir); путь задаётся только через `pw_dir`
 не пересобираются при правке `localoptions.h` (нет dependency) → после правки
 нужен `find netutils/dropbear -name '*.o' -delete` + `make`.
 
-**Хост-ключ:** `~/.ssh/intercom` + `~/.ssh/intercom.pub` (ed25519, без
-passphrase, сгенерированы на хосте).
+**Хост-ключи:** `~/.ssh/intercom` (юзер intercom) и `~/.ssh/intercom_root`
+(юзер root), ed25519 без passphrase.
+
+## 14. Отдельные пользователи SSH (✅ 2026-12-25)
+
+**Результат:** два юзера с раздельными ключами, home и привилегиями:
+
+| Юзер | uid/gid | home | ключ |
+|---|---|---|---|
+| `root` | 0/0 | `/data/home/root` | `~/.ssh/intercom_root` |
+| `intercom` | 1000/1000 | `/data/home/intercom` | `~/.ssh/intercom` |
+
+`ssh -i <ключ> <user>@ip` работает для обоих; чужой ключ — `Permission denied
+(publickey)`. setuid работает: из-под intercom `ls /data/home/root` →
+`opendir failed: 13` (EACCES), из-под root — ок.
+
+**Механизм:**
+- `/etc/passwd` — статический файл (патч `nuttx-esp32s3-multiuser-passwd.patch`:
+  файл `boards/.../esp32s3-devkit/src/etc/passwd` + `RCRAWS` в Make.defs), не
+  mkpasswd, пароли `x` (парольная аутентификация отключена).
+- `CONFIG_LIBC_PASSWD_FILE=y` + `PATH="/etc/passwd"` → NuttX `getpwnam` читает
+  passwd; `dropbear_getpwnam` делегирует в него (реальный uid/home).
+- `DROPBEAR_SVR_MULTIUSER=1` (вытекает из `SCHED_USER_IDENTITY`): dropbear читает
+  `authorized_keys` через `seteuid(pw_uid)` — **от имени юзера**, поэтому
+  `authorized_keys`+`.ssh`+home должны принадлежать юзеру (не root).
+- `dropbear_nshsession.c`: `setgid`+`setuid` перед `nsh_session`.
+
+**Грабли:**
+- В NuttX `fs_checkmode` **нет root-обхода** для user-потоков → демон (euid=0)
+  не читает файлы, принадлежащие uid 1000. Отсюда: с `MULTIUSER=1`
+  `authorized_keys` читается через `seteuid` юзером → файл должен быть
+  **chown юзеру**, а не root (иначе `Permission denied`).
+- Права: `chown 1000:1000 /data/home/intercom{,.ssh,/authorized_keys}` +
+  `chmod 700/700/600`. Для root аналогично с uid 0.

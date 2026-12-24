@@ -106,18 +106,30 @@ SSH по ed25519-ключу, парольная аутентификация о�
 |---|---|
 | `netutils/dropbear/port/localoptions.h` | `DROPBEAR_SVR_PUBKEY_AUTH 0→1`, `DROPBEAR_SVR_PASSWORD_AUTH 1→0`, `DROPBEAR_ED25519 0→1`. |
 | `netutils/dropbear/Makefile` | Добавить в CSRCS: `ed25519.c`, `gened25519.c`, `svr-authpubkey.c`. |
-| `netutils/dropbear/port/nuttx_auth.c` | `g_dropbear_dir` `/` → `/data/home/intercom` (→ `~/.ssh/authorized_keys` = `/data/home/intercom/.ssh/authorized_keys`). |
+| `netutils/dropbear/port/nuttx_auth.c` | `dropbear_getpwnam/getpwuid` → делегируют в NuttX `getpwnam` (реальный uid/home из `/etc/passwd`). |
+| `netutils/dropbear/dropbear_nshsession.c` | `setgid`+`setuid` к `pw_uid/pw_gid` перед NSH-сессией (сессия от имени юзера). |
 
 Права `authorized_keys` проверяются **штатно** (`checkpubkeyperms`), без
 заглушки: для этого в `esp32s3-storage.frag` включены `CONFIG_SCHED_USER_IDENTITY`,
 `PSEUDOFS_ATTRIBUTES`, `FS_PERMISSION` (`FS_LITTLEFS_ATTR_UPDATE` уже y) — LittleFS
-хранит mode/uid/gid в custom-атрибутах. После загрузки ключа:
-`chmod 700 /data/home/intercom{,.ssh}` + `chmod 600 authorized_keys`.
+хранит mode/uid/gid в custom-атрибутах.
 
-Загрузка ключа (первичная): `ssh-keygen -t ed25519 -f ~/.ssh/intercom`, затем
-`echo "<pubkey>" > /data/home/intercom/.ssh/authorized_keys` в NSH (нужен
-`CONFIG_LINE_MAX=256`, т.к. ключ 97 симв. > дефолтных 80). Вход:
-`ssh -i ~/.ssh/intercom root@<ip>`.
+> ⚠️ `DROPBEAR_SVR_MULTIUSER=1` (из `SCHED_USER_IDENTITY`) заставляет dropbear
+> читать `authorized_keys` через `seteuid(pw_uid)` — от имени юзера. Значит
+> `authorized_keys`+`.ssh`+home должны быть **chown юзеру** (не root), иначе
+> `Permission denied`. В NuttX `fs_checkmode` без root-обхода для user-потоков.
+
+Загрузка ключа (первичная): `ssh-keygen -t ed25519`, затем `echo "<pubkey>" >
+<home>/.ssh/authorized_keys` в NSH (нужен `CONFIG_LINE_MAX=256`). Вход:
+`ssh -i <ключ> <user>@<ip>`.
+
+### `nuttx-esp32s3-multiuser-passwd.patch` (применять к `apache/nuttx`)
+Статический `/etc/passwd` (без mkpasswd, пароли `x`) + его упаковка в ROMFS.
+
+| Файл | Что делает |
+|---|---|
+| `boards/.../esp32s3-devkit/src/etc/passwd` | (новый) `root:x:0:0:…:/data/home/root:/bin/sh` + `intercom:x:1000:1000:…:/data/home/intercom:/bin/sh`. |
+| `boards/.../common/src/Make.defs` | При `CONFIG_LIBC_PASSWD_FILE` добавить `RCRAWS = etc/passwd`. |
 
 > ⚠️ Парольная аутентификация отключена на этапе компиляции (без ключа войти
-> нельзя). Ключ первично загружается по UART-консоли.
+> нельзя). Ключи первично загружаются по UART-консоли.

@@ -1,0 +1,25 @@
+diff --git a/boards/xtensa/esp32s3/common/src/Make.defs b/boards/xtensa/esp32s3/common/src/Make.defs
+index cd02819bc1..843c05890d 100644
+--- a/boards/xtensa/esp32s3/common/src/Make.defs
++++ b/boards/xtensa/esp32s3/common/src/Make.defs
+@@ -119,8 +119,11 @@ ifeq ($(CONFIG_ETC_ROMFS),y)
+ ifeq ($(CONFIG_SYSTEM_NXINIT),y)
+   RCSRCS += etc/init.d/init.rc
+ endif
++ifeq ($(CONFIG_LIBC_PASSWD_FILE),y)
++  RCRAWS  = etc/passwd
++endif
+ ifeq ($(CONFIG_TXTABLE_PARTITION),y)
+-  RCRAWS  = etc/txtable.txt
++  RCRAWS += etc/txtable.txt
+ endif
+ endif
+ 
+diff --git a/boards/xtensa/esp32s3/esp32s3-devkit/src/etc/passwd b/boards/xtensa/esp32s3/esp32s3-devkit/src/etc/passwd
+new file mode 100644
+index 0000000000..3b8596b1e3
+--- /dev/null
++++ b/boards/xtensa/esp32s3/esp32s3-devkit/src/etc/passwd
+@@ -0,0 +1,2 @@
++root:x:0:0:root:/data/home/root:/bin/sh
++intercom:x:1000:1000:intercom:/data/home/intercom:/bin/sh
