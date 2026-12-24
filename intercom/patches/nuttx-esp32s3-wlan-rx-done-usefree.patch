@@ -1,0 +1,33 @@
+diff --git a/arch/xtensa/src/common/espressif/esp_wlan_netdev.c b/arch/xtensa/src/common/espressif/esp_wlan_netdev.c
+index 595f95739f..d87b4cb532 100644
+--- a/arch/xtensa/src/common/espressif/esp_wlan_netdev.c
++++ b/arch/xtensa/src/common/espressif/esp_wlan_netdev.c
+@@ -1018,11 +1018,14 @@ static int wlan_rx_done(struct esp_wlan_priv_s *priv,
+   flags = spin_lock_irqsave(&priv->rx_lock);
+   netpkt_add_queue(pkt, &priv->netdev_rx_queue);
+   spin_unlock_irqrestore(&priv->rx_lock, flags);
+-  if (ret != OK)
+-    {
+-      wlerr("ERROR: Failed to add packet to queue\n");
+-      goto out;
+-    }
++
++  /* The copy and enqueue succeeded.  Normalize the return value: the
++   * netpkt_copyin() above returns the number of bytes copied (a positive
++   * value) on success, not OK, so force it back to OK before the shared
++   * error path below decides whether to free the packet.
++   */
++
++  ret = OK;
+ 
+ out:
+   if (eb != NULL)
+@@ -1030,7 +1033,7 @@ out:
+       esp_wifi_api_free_rx_buffer(eb);
+     }
+ 
+-  if (ret != OK && pkt != NULL)
++  if (ret < 0 && pkt != NULL)
+     {
+       netpkt_free(&priv->dev, pkt, NETPKT_RX);
+     }

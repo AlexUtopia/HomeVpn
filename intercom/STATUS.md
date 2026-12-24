@@ -542,6 +542,7 @@ intercom/
 │   ├── nuttx-esp32s3-kernel-wifi.patch
 │   ├── esp-hal-3rdparty-kernel-wifi.patch
 │   ├── nuttx-esp32s3-protected-psram-user-heap.patch
+│   ├── nuttx-esp32s3-wlan-rx-done-usefree.patch
 │   └── esp-hal-3rdparty-protected-crossheap-log.patch
 ├── scripts/build-nuttx-esp32s3.sh         # оркестратор (использует lib/bash)
 └── lib/bash/packages/
@@ -655,25 +656,38 @@ SIGSEGV task wifi: EXCCAUSE=28 EXCVADDR=0 PC=4207b848 A0=8202f2c9
 - Цикл: `tail = qh_tail = 0x3fca8d98` → `IOB_FLAG_TEST` = 0 (нет флага) →
   `tail = IOB_LINK_GET = io_flink & ~3 = 0` → чтение `[0]` → **LoadProhibited**.
 
-**Механизм:** элемент очереди (`netdev_rx_queue`) остался с `io_flink=0` (состояние
-после `iob_remove_queue` → `last->io_flink = NULL`), но `qh_head/qh_tail` всё ещё
-указывают на него. RX-очередь наполняется из `wlan_rx_done` (wifi-task) и
-опустошается из `esp_wlan_receive` (netdev-thread) — обе под спинлоком `rx_lock`,
-но **wifi-task работает в user world (`PS.UM=1`)**: привилегированный `rsil` в
-`spin_lock_irqsave` в user-режиме не сериализует доступ с kernel-потоком. SMP
-выключен (одно ядро) ⇒ это не межъядерная гонка, а нарушение блокировки
-user/kernel-world.
+**Настоящий механизм (уточнён 2026-12-24, после отброса гипотез о гонке):**
+это **use-after-free**, а не гонка и не «user world». В `wlan_rx_done`
+(`esp_wlan_netdev.c`):
 
-**Регрессия:** в iob-рефакторинге (флаг `IOB_CHAIN_END` в младших битах `io_flink`):
-`9a4364d3ce` (low-bit flags), `982f65137b` (walk «до реального конца»),
-`f8c187c1bf` (inline `iob_remove_queue`), `6499890425` (shared ownership) —
-все после `a566134e`. Баг апстрима в PROTECTED-нетворкинге (wifi-драйвер в
-user world делит iob-очередь с kernel).
+1. `netpkt_copyin()` (= `iob_trycopyin` → `iob_copyin_internal`) на успехе
+   возвращает **`total` — число скопированных байт (положительное)**, а не `OK`.
+2. После `netpkt_add_queue()` стоит `if (ret != OK) goto out;` — при положительном
+   `ret` это срабатывает, и дальше `if (ret != OK && pkt != NULL) netpkt_free(...)`
+   **освобождает пакет, который только что был добавлен в `netdev_rx_queue`**.
+3. Освобождённый буфер уходит в пул, его `io_flink` обнуляется при следующей
+   аллокации, а `qh_head/qh_tail` остаются висячими → следующий `iob_add_queue`
+   обходит freed-буфер по `io_flink=0` → LoadProhibited.
 
-**Следующий шаг (Wi-Fi):** починить синхронизацию `netdev_rx_queue` между
-user-world wifi-task и kernel netdev-thread (или в апстриме, или локальным
-патчем: например, перенести `rx_lock`-критическую секцию в kernel через syscall,
-либо перевести wifi-task в kernel world). Затем до ping, затем BLE / libc++ / dropbear.
+Подтверждено кольцевым буфером `iob_alloc`/`iob_free` в SRAM (dump из
+fault-хендлера, т.к. из PS.UM=1 ни syslog, ни прямой UART не печатают):
+`ALLOC 3fcaa598 → RXADD(io_flink=1) → FREE 3fcaa598 (caller=netpkt_free) →
+RXADD(head=3fcaa598, io_flink=0) → crash`.
+
+**История:** коммит `2e39707f3a` (Espressif, сен-2025) уже чинил `if (ret != OK)`
+→ `if (ret < 0)`, но только проверку copyin. После refactor'а `netpkt_tryadd_queue`
+(возвращал результат) → `netpkt_add_queue` (void), **после** add снова появился
+висячий `if (ret != OK)`, который и освобождает пакет.
+
+**Фикс (✅ применён, патч `nuttx-esp32s3-wlan-rx-done-usefree.patch`):**
+в `wlan_rx_done` после успешного `netpkt_add_queue` — `ret = OK` (нормализация
+положительного возврата copyin), а `if (ret != OK && pkt != NULL)` →
+`if (ret < 0 && pkt != NULL)` (free только при реальной ошибке copyin).
+
+**Результат (✅ 2026-12-24):** `renew wlan0` не падает (SIGSEGV=0), DHCP получает
+`inet addr:10.0.0.2 / DRaddr:10.0.0.1 / Mask:255.255.255.0`. Wi-Fi STA работает.
+
+**Следующий шаг (Wi-Fi):** ping до `10.0.0.1`, затем BLE / libc++ / dropbear.
 
 ### PROTECTED+NSH — что сделано (✅ 2026-12-20)
 

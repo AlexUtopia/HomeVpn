@@ -68,5 +68,10 @@ KERNEL-режим отложен (см. `STATUS.md` §4.3). PROTECTED (`esp32s3-
 |---|---|
 | `nuttx/src/heap_caps.c` | Подавить флуд «cross-heap free» (лог `LOG_ERR` → `LOG_DEBUG`). В PROTECTED mbedtls (esp_mem.c) держит свои аллокации в user-heap (8 МБ PSRAM), а освобождает через `heap_caps_free()` (kernel heap) — это штатный cross-heap free, который корректно роутится в `free()`. Kernel SRAM (~100 КБ) слишком мала для WPA-handshake, поэтому переводить mbedtls на kernel heap нельзя. |
 
+### `nuttx-esp32s3-wlan-rx-done-usefree.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `arch/xtensa/src/common/espressif/esp_wlan_netdev.c` | Чинит **use-after-free** в `wlan_rx_done`: `netpkt_copyin()` на успехе возвращает число скопированных байт (положительное), а не `OK`; висячий `if (ret != OK)` после `netpkt_add_queue` трактовал это как ошибку и освобождал пакет, остающийся в `netdev_rx_queue` → висячий указатель → SIGSEGV `iob_add_queue` при следующем пакете. Фикс: `ret = OK` после успешного enqueue + free только при `ret < 0`. (Коммит апстрима `2e39707f3a` чинил лишь проверку copyin; после refactor'а `netpkt_tryadd_queue`→`netpkt_add_queue` проверка после add вернулась.) |
+
 Применяется после `make context` (который сбрасывает esp-hal-3rdparty через
 `reset --hard`), в `nuttx_build_protected` → `nuttx_apply_esp_hal_patches`.
