@@ -592,12 +592,16 @@ intercom/
 - **⚠️ SIGSEGV при DHCP (`renew wlan0`)**: после `wapi psk`/`essid` (STA connect
   с флудом cross-heap) `renew` (DHCP) даёт `esp32s3_userfault_abort: SIGSEGV task
   wifi: EXCCAUSE=28 (LoadStoreError) EXCVADDR=0 PC=4207c7af` = `iob_add_queue`
-  (mm/iob/iob_add_queue.c:89, null `qh_tail` при `qh_head != NULL`). Это
-  несогласованность IOB-очереди в Wi-Fi TX-пути (не связана с mbedtls/heap).
-  Отдельная задача.
+  (mm/iob/iob_add_queue.c:89/96, null `qh_tail` при `qh_head != NULL`). Это
+  несогласованность IOB-очереди в RX-пути (не связана с mbedtls/heap).
+  Диагностика: `wifi`-задача — kernel-thread в user world (world 1), поэтому
+  kernel `syslog`/`_err`-хуки в `iob_add_queue` не выводят; `SCHED_BACKTRACE`/
+  `DEBUG_ASSERTIONS`/`ALLSYMS` ломают ранний boot (чувствительность к раскладке,
+  как в KERNEL §4.3); OpenOCD не собран (JTAG `303a:1001` есть). Для caller нужен
+  JTAG-бэк-трейс или точечный анализ RX-пути (ipfrag/icmp/arp/neighbor/netpoll).
 
-**Следующий шаг (Wi-Fi):** разобраться с SIGSEGV в `iob_add_queue` при DHCP,
-затем довести до ping, затем BLE / libc++ / dropbear.
+**Следующий шаг (Wi-Fi):** разобраться с SIGSEGV в `iob_add_queue` при DHCP
+(нужен caller — JTAG/OpenOCD), затем до ping, затем BLE / libc++ / dropbear.
 
 ### PROTECTED+NSH — что сделано (✅ 2026-12-20)
 
