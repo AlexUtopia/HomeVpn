@@ -1,6 +1,6 @@
 # NuttX + Wi-Fi на ESP32-S3-DevKit — статус
 
-Дата: 2026-12-19 (обновлено 2026-12-24, Wi-Fi STA починена)
+Дата: 2026-12-19 (обновлено 2026-12-24, Wi-Fi STA + dropbear SSH починены)
 
 > **ТЕКУЩЕЕ РЕШЕНИЕ (2026-12-20):** KERNEL-режим **отложен** — Wi-Fi в KERNEL
 > упирается в глубокий баг windowed-ABI + WCL/PMS + user-heap (`PC=0xdeadbeef`,
@@ -519,8 +519,9 @@ PSRAM-кучи (`esp32s3_kernel_psram.c`) остаётся dormant (no-op при
 
 ## 7. Что ещё не сделано
 
-- **BLE** — драйверы не включались (план: после Wi-Fi).
-- **dropbear SSH** (Фаза 3) — не начат.
+- **dropbear SSH** — ✅ сделано (2026-12-24): `ssh root@192.168.0.157` →
+  NSH. См. §11.
+- **BLE** — драйверы не включались (план: после Wi-Fi/dropbear).
 - **Приложение `intercom`** (boost::asio, C++20) — исходник и CMake готовы,
   кросс-сборка boost 1.93.0 не начата.
 - **libc++/exceptions/RTTI** — не включались (отложены до сборки приложения).
@@ -749,3 +750,52 @@ Wi-Fi STA работает. (Косметика: `wapi show` отдаёт `Flag:
   `--wrap=free`.
 - Сброс платы для чтения лога: `DTR=False` (норм. загрузка) + импульс `RTS`
   (EN); прошивка — `sg dialout -c "make flash ESPTOOL_PORT=/dev/ttyUSB0"`.
+
+## 11. dropbear SSH (✅ 2026-12-24)
+
+**Результат:** `ssh root@192.168.0.157` → пароль → NSH (`uname -a` отвечает).
+Баннер `SSH-2.0-dropbear_2026.91`, KEX curve25519, cipher chacha20-poly1305 /
+aes128-ctr, MAC hmac-sha2-256. dropbear-процесс живёт в `nuttx_user.bin`
+(NSH-builtin), драйверы (`/dev/crypto`, PTY, `/dev/urandom`) — в `nuttx.bin`.
+
+**Конфиг** — фрагмент `configs/esp32s3-dropbear.frag` (применяется как
+`NUTTX_CONFIG_FRAGMENT`). Помимо очевидных зависимостей
+(`PSEUDOTERM`, `DEV_URANDOM`, `CRYPTO_*`, `FSUTILS_PASSWD`, `NETUTILS_CODECS`/
+`CODECS_BASE64`, `LIBC_GAISTRERROR`, `NETUTILS_DROPBEAR`, `NSH_DROPBEAR`) —
+четыре неочевидных фикса:
+
+- **`CONFIG_ARCH_SETJMP_H=y`** — `setjmp`/`longjmp`. С `=n` NuttX полагается на
+  libc тулчейна (newlib), которая **не** линкуется в user-образ → undefined
+  reference. Включает собственную реализацию xtensa
+  (`libs/libc/machine/xtensa/arch_setjmp.S`).
+- **`CONFIG_FS_LINKS=y`** — `link()` (gensignkey.c, атомарная установка
+  host-key); гейтится `CONFIG_FS_LINKS` (syscall proxy `PROXY_link.c`).
+- **`# CONFIG_TLS_ALIGNED is not set`** — ключевой фикс. `TLS_ALIGNED` (default
+  `BUILD_PROTECTED`) хранит TLS-инфо в начале стека, выровненного по
+  `2^TLS_LOG2_MAXSTACK` (=8КБ), и `task_init`/`pthread_create` отклоняют стек
+  `> TLS_MAXSTACK` с **EINVAL**. dropbear (стек 64КБ) и scp (32КБ) падали с
+  `command not found` (реальная причина — EINVAL от spawn). Глобально поднять
+  `TLS_LOG2_MAXSTACK` нельзя — выравнивание касается и ядерных стеков
+  (~100КБ SRAM, не влезут → hang до NSH). Отключение `TLS_ALIGNED` переводит
+  на unaligned TLS (через syscall); `TLS_TASK_NELEM` (нужен Wi-Fi) не зависит.
+- **`CONFIG_FS_TMPFS=y`** — writable `/tmp` (tmpfs в PSRAM) под host-key;
+  без него dropbear не может создать `/tmp/dropbear_ecdsa_host_key`.
+
+**Board-фрагмент** (`esp32s3-n32r8v.frag`): добавлен **`CONFIG_NDEBUG=y`** —
+обход link-ошибки `_data_start`/`_data_end` (`bootloader_esp32s3.o` содержит
+`assert(&_data_start <= &_data_end)`; assert активен только при `!NDEBUG`).
+
+**Host-key/пароль:** ECDSA host-key генерится на лету в `/tmp` (tmpfs) —
+пересоздаётся каждый boot → для клиента `ssh -o StrictHostKeyChecking=no -o
+UserKnownHostsFile=/dev/null`. Пароль `root` хэшируется на этапе сборки в
+`/etc/passwd` (`BOARD_ETC_ROMFS_PASSWD_ENABLE`, PBKDF2-HMAC-SHA256). Порт 22.
+
+**Не авто-стартует:** сеть инициализируется вручную (`ifup`/`wapi`/`renew`),
+поэтому dropbear запускается после Wi-Fi вручную (`dropbear &`). Авто-старт
+по Wi-Fi-up — следующий шаг (rcS-скрипт).
+
+**Правки сборочного скрипта:** `nuttx_apply_esp_hal_patches` теперь применяет
+только `esp-hal-3rdparty-protected-*.patch` (старый `…-kernel-wifi.patch` для
+KERNEL-режима конфликтовал с psram-heapcaps). Плюс стаб host-инструмента
+`/opt/src/host-tools/bin/kconfig-tweak` (`sethost.sh` требует его, kconfig-
+frontends не установлен) — аналог уже имеющегося стаба `kconfig-merge`.

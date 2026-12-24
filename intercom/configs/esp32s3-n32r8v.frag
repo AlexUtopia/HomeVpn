@@ -25,6 +25,12 @@ CONFIG_ESP32S3_SPIRAM_MODE_OCT=y
 CONFIG_ESP32S3_SPIRAM_SPEED_80M=y
 # CONFIG_ESP32S3_SPIRAM_MEMTEST is not set
 
+# Simple Boot + PROTECTED: bootloader_esp32s3.o содержит assert(&_data_start <=
+# &_data_end), а символы _data_start/_data_end определены только во FLAT-линкере
+# (esp32s3_sections.ld). assert активен лишь при !NDEBUG — отключаем его, чтобы
+# не ловить undefined reference (см. STATUS.md §9).
+CONFIG_NDEBUG=y
+
 # Boot: Simple Boot (без 2nd-stage bootloader) — kernel@0x0, user@0x80000.
 # По умолчанию BUILD_PROTECTED включает ESP32S3_APP_FORMAT_LEGACY
 # (`default y if BUILD_PROTECTED`), что требует ESP-IDF bootloader; здесь

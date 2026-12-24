@@ -236,7 +236,7 @@ function nuttx_apply_esp_hal_patches() {
         return 0
     fi
 
-    for patch in "${ESP_HAL_PATCHES_DIR}"/esp-hal-3rdparty-*.patch; do
+    for patch in "${ESP_HAL_PATCHES_DIR}"/esp-hal-3rdparty-protected-*.patch; do
         [[ -f "${patch}" ]] || continue
         echo "Applying esp-hal-3rdparty patch: $(basename "${patch}")"
         if ! git -C "${ESP_HAL_PATH}" apply --check "${patch}" 2>/dev/null; then
