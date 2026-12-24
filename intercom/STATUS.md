@@ -542,7 +542,7 @@ intercom/
 │   ├── esp-hal-3rdparty-kernel-wifi.patch
 │   ├── nuttx-esp32s3-protected-psram-user-heap.patch
 │   ├── nuttx-esp32s3-wlan-rx-done-usefree.patch
-│   └── esp-hal-3rdparty-protected-crossheap-log.patch
+│   └── esp-hal-3rdparty-protected-psram-heapcaps.patch
 ├── scripts/build-nuttx-esp32s3.sh         # оркестратор (использует lib/bash)
 └── lib/bash/packages/
     ├── nuttx.include.sh
@@ -584,14 +584,19 @@ intercom/
   `esp_spiram_allocable_vaddr_*()`. `free` → `Umem` ~8 388 604 Б (~8 МБ), `Kmem`
   ~100 КБ. WC/PMS для PSRAM в PROTECTED не программируются (PSRAM открыт обоим
   мирам), поэтому доп. настройка изоляции не нужна.
-- **✅ Cross-heap free (подавлен)**: подключение STA заливает консоль
-  `heap_caps_free: ptr ... not in kernel heap (cross-heap free)`. Источник —
-  mbedtls `esp_mem.c`: держит аллокации в user-heap (PSRAM 8 МБ), а освобождает
-  через `heap_caps_free()` (kernel heap). Это **штатный** cross-heap free для
-  PROTECTED (kernel SRAM ~100 КБ слишком мала для WPA-handshake, переводить
-  mbedtls на kernel heap нельзя — исчерпание → SIGSEGV в `iob_add_queue`).
-  Routing в `free()` корректен (память не теряется). Фикс — убран лог в
-  `heap_caps.c` (патч `esp-hal-3rdparty-protected-crossheap-log.patch`).
+- **✅ Cross-heap free (исправлен)**: mbedtls `esp_mem.c` (ветка `#else` без
+  `CONFIG_MBEDTLS_*_MEM_ALLOC`) аллоцирует через `calloc()` в user-heap
+  (PSRAM 8 МБ), а освобождает через `heap_caps_free()` (kernel-heap check).
+  Это **штатный** cross-heap free для PROTECTED (kernel SRAM ~100 КБ мала для
+  WPA-handshake, переводить mbedtls на kernel heap нельзя). `heap_caps_free`
+  корректно роутит не-kernel указатель в `free()` (память не теряется), но
+  раньше шумно логировал `LOG_ERR`. Фикс — убран лог в `heap_caps.c`
+  (патч `esp-hal-3rdparty-protected-psram-heapcaps.patch`, заменил
+  `…-crossheap-log.patch`). Флуд = 0.
+  ⚠️ Роут non-DMA в `heap_caps_malloc/calloc` в user-heap/PSRAM даёт boot-loop
+  (`RTCWDT_RTC_RST`) — буферы Wi-Fi/PHY, требующие SRAM, попадают в PSRAM.
+  Плюс `SPIRAM_MEMTEST` (write/read 8 МБ на 40 МГц) превышает таймаут
+  RTC-вотчдога → boot-loop: отключить MEMTEST + `SPIRAM_SPEED_80M`.
 - **🔴 SIGSEGV при DHCP (`renew wlan0`) — upstream-баг, НЕ наша регрессия.**
   Корень локализован точно (JTAG + программная инструментация fault-хендлера,
   2026-12-24, см. ниже). После `wapi psk`/`essid` (STA connect с флудом

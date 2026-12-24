@@ -63,10 +63,14 @@ KERNEL-режим отложен (см. `STATUS.md` §4.3). PROTECTED (`esp32s3-
 
 Результат: `free` показывает `Umem` ~8 МБ (PSRAM), Wi-Fi работает без hang.
 
-### `esp-hal-3rdparty-protected-crossheap-log.patch` (применять к `esp-hal-3rdparty`, `cf95a27f`)
+### `esp-hal-3rdparty-protected-psram-heapcaps.patch` (применять к `esp-hal-3rdparty`, `cf95a27f`)
 | Файл | Что делает |
 |---|---|
-| `nuttx/src/heap_caps.c` | Подавить флуд «cross-heap free» (лог `LOG_ERR` → `LOG_DEBUG`). В PROTECTED mbedtls (esp_mem.c) держит свои аллокации в user-heap (8 МБ PSRAM), а освобождает через `heap_caps_free()` (kernel heap) — это штатный cross-heap free, который корректно роутится в `free()`. Kernel SRAM (~100 КБ) слишком мала для WPA-handshake, поэтому переводить mbedtls на kernel heap нельзя. |
+| `nuttx/src/heap_caps.c` | В `heap_caps_free()` убрать флуд «cross-heap free» (`syslog(LOG_ERR, …)`). В PROTECTED mbedtls (`esp_mem.c`, ветка `#else` без `CONFIG_MBEDTLS_*_MEM_ALLOC`) аллоцирует через `calloc()` в **user-heap** (8 МБ PSRAM), а освобождает через `heap_caps_free()` (kernel-heap check). Указатель не в kernel-heap → `heap_caps_free` корректно роутит в `free()`, но раньше шумно логировал как ошибку. Фикс: роут остаётся, лог убран. Kernel SRAM (~100 КБ) мала для WPA-handshake, переводить mbedtls на kernel heap нельзя. Заменяет старый `…-crossheap-log.patch`. |
+
+> ⚠️ Не роутить non-DMA в `heap_caps_malloc`/`calloc` в user-heap/PSRAM — это даёт
+> boot-loop (`RTCWDT_RTC_RST`): буферы Wi-Fi/PHY, которым нужен SRAM, попадают в
+> PSRAM. Фикс только в `heap_caps_free`.
 
 ### `nuttx-esp32s3-wlan-rx-done-usefree.patch` (применять к `apache/nuttx`)
 | Файл | Что делает |

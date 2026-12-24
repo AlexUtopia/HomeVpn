@@ -11,12 +11,19 @@
 #
 # Валидировано 2026-12-24: NSH + Wi-Fi STA + DHCP + ping работают.
 
-# Flash: octal (32MB; CONFIG_ESP32S3_FLASH_32M выбирается chip-вариантом)
+# Flash: octal (32MB; CONFIG_ESP32S3_FLASH_32M выбирается chip-вариантом).
+# OCT по умолчанию тянет SAMPLE_MODE_DTR (в NuttX «Not yet implemented») —
+# форсируем STR.
 CONFIG_ESP32S3_FLASH_MODE_OCT=y
+CONFIG_ESP32S3_FLASH_SAMPLE_MODE_STR=y
 
 # PSRAM: octal 8MB (реализация user-heap — патч nuttx-esp32s3-protected-psram-user-heap.patch)
 CONFIG_ESP32S3_SPIRAM=y
 CONFIG_ESP32S3_SPIRAM_MODE_OCT=y
+# 80 МГц + выключенный MEMTEST: write/read всего 8 МБ PSRAM на 40 МГц при
+# загрузке превышает таймаут RTC-вотчдога -> boot-loop (rst:0x10 RTCWDT_RTC_RST).
+CONFIG_ESP32S3_SPIRAM_SPEED_80M=y
+# CONFIG_ESP32S3_SPIRAM_MEMTEST is not set
 
 # Boot: Simple Boot (без 2nd-stage bootloader) — kernel@0x0, user@0x80000.
 # По умолчанию BUILD_PROTECTED включает ESP32S3_APP_FORMAT_LEGACY
