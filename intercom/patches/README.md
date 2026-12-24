@@ -98,3 +98,21 @@ KERNEL-режим отложен (см. `STATUS.md` §4.3). PROTECTED (`esp32s3-
 > Креды Wi-Fi (SSID/пароль) **не** хранятся в конфиге/патчах — они лежат в
 > `/data/wapi.conf` (JSON, пишется через `wapi save_config` на writable-флешке
 > LittleFS). См. `configs/esp32s3-storage.frag` и `configs/esp32s3-wifi.frag`.
+
+### `nuttx-apps-dropbear-pubkey.patch` (применять к `apache/nuttx-apps`)
+SSH по ed25519-ключу, парольная аутентификация отключена.
+
+| Файл | Что делает |
+|---|---|
+| `netutils/dropbear/port/localoptions.h` | `DROPBEAR_SVR_PUBKEY_AUTH 0→1`, `DROPBEAR_SVR_PASSWORD_AUTH 1→0`, `DROPBEAR_ED25519 0→1`. |
+| `netutils/dropbear/Makefile` | Добавить в CSRCS: `ed25519.c`, `gened25519.c`, `svr-authpubkey.c`; применить `patch/0005-skip-pubkey-perm-check.patch`. |
+| `netutils/dropbear/port/nuttx_auth.c` | `g_dropbear_dir` `/` → `/data/home/intercom` (→ `~/.ssh/authorized_keys` = `/data/home/intercom/.ssh/authorized_keys`). |
+| `netutils/dropbear/patch/0005-skip-pubkey-perm-check.patch` | (новый) Пропустить `checkpubkeyperms` — у LittleFS `stat` отдаёт mode 0777, dropbear отклонил бы ключ. |
+
+Загрузка ключа (первичная): `ssh-keygen -t ed25519 -f ~/.ssh/intercom`, затем
+`echo "<pubkey>" > /data/home/intercom/.ssh/authorized_keys` в NSH (нужен
+`CONFIG_LINE_MAX=256`, т.к. ключ 97 симв. > дефолтных 80). Вход:
+`ssh -i ~/.ssh/intercom root@<ip>`.
+
+> ⚠️ Парольная аутентификация отключена на этапе компиляции (без ключа войти
+> нельзя). Ключ первично загружается по UART-консоли.

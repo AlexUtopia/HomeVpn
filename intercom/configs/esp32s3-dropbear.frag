@@ -58,6 +58,17 @@ CONFIG_FS_LINKS=y
 CONFIG_NETUTILS_DROPBEAR=y
 CONFIG_NSH_DROPBEAR=y
 CONFIG_NETUTILS_DROPBEAR_PORT=22
+# Парольная аутентификация ОТКЛЮЧЕНА (только ключи): в патче
+# nuttx-apps-dropbear-pubkey.patch localoptions.h выставляет
+# DROPBEAR_SVR_PUBKEY_AUTH=1, DROPBEAR_SVR_PASSWORD_AUTH=0, DROPBEAR_ED25519=1.
+# authorized_keys: ~/.ssh/authorized_keys, где ~ = pw_dir = /data/home/intercom
+# (nuttx_auth.c). Права не проверяются (патч 0005-skip-pubkey-perm-check).
+
+# --- длинная командная строка (запись authorized_keys через echo) ---
+# ed25519-ключ (97 симв.) не влезает в дефолтный LINE_MAX=80; нужно >97 для
+# `echo <key> > /data/home/intercom/.ssh/authorized_keys` при первичной
+# настройке (ключ потом хранится на /data, персистентен).
+CONFIG_LINE_MAX=256
 # Host-key на writable-флешке /data (LittleFS): dropbear сам генерирует ECDSA
 # P-256 при первом старте (NETUTILS_DROPBEAR_GENERATE_HOSTKEY=y) и сохраняет —
 # ключ переживает reboot (нет смены host-key, StrictHostKeyChecking не нужен).

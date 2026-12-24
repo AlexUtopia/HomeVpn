@@ -837,3 +837,35 @@ ROM-версию) → undefined reference в `lfs_vfs.c`. Заменён руч�
 
 **Сборочный скрипт:** `nuttx_configure_protected` применяет список фрагментов
 (`NUTTX_CONFIG_FRAGMENT` — пробел-разделённый: `storage wifi dropbear`).
+
+## 13. SSH по ed25519-ключу, пароль отключён (✅ 2026-12-24)
+
+**Результат:** `ssh -i ~/.ssh/intercom root@192.168.0.157` → NSH без пароля;
+`ssh root@...` без ключа → `Permission denied (publickey)` (парольная
+аутентификация отключена на этапе компиляции).
+
+**Патч `nuttx-apps-dropbear-pubkey.patch`** (nuttx-apps):
+- `localoptions.h`: `DROPBEAR_SVR_PUBKEY_AUTH=1`, `DROPBEAR_SVR_PASSWORD_AUTH=0`,
+  `DROPBEAR_ED25519=1`.
+- `Makefile`: в CSRCS добавлены `ed25519.c`, `gened25519.c`, `svr-authpubkey.c`
+  (порт не компилировал их — undefined `svr_auth_pubkey`/`gen_ed25519_priv_key`),
+  + применение `patch/0005-skip-pubkey-perm-check.patch`.
+- `nuttx_auth.c`: `g_dropbear_dir` `/` → `/data/home/intercom` (authorized_keys
+  = `~/.ssh/authorized_keys` = `/data/home/intercom/.ssh/authorized_keys`).
+- `patch/0005-…`: пропустить `checkpubkeyperms` (LittleFS `stat` отдаёт mode
+  0777 → dropbear отклонил бы ключ).
+
+**Ключ/каталог:** `/data/home/intercom/.ssh/authorized_keys` — подготовлен под
+**отдельного пользователя** (следующий шаг). Первичная загрузка — по UART:
+`echo "<pubkey>" > /data/home/intercom/.ssh/authorized_keys`. Для этого
+`CONFIG_LINE_MAX=256` (ed25519-ключ 97 симв. > дефолтных 80 — NSH режет строку).
+
+**Грабли по пути:** `-A` в dropbear — опция `DROPBEAR_PLUGIN` (не
+authorized_keys_dir); путь задаётся только через `pw_dir`. `ssh-copy-id` не
+работает (NSH не умеет `;`/`&&`/`~`/`umask`) — ключ грузим `echo`/UART. `echo`
+с кавычками ломается в NSH → писать без кавычек (3 аргумента). Объекты dropbear
+не пересобираются при правке `localoptions.h` (нет dependency) → после правки
+нужен `find netutils/dropbear -name '*.o' -delete` + `make`.
+
+**Хост-ключ:** `~/.ssh/intercom` + `~/.ssh/intercom.pub` (ed25519, без
+passphrase, сгенерированы на хосте).

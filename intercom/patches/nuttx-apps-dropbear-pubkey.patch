@@ -1,0 +1,86 @@
+diff --git a/netutils/dropbear/Makefile b/netutils/dropbear/Makefile
+index f36398088..345687a76 100644
+--- a/netutils/dropbear/Makefile
++++ b/netutils/dropbear/Makefile
+@@ -82,6 +82,8 @@ CSRCS += \
+ 	dropbear/src/compat.c \
+ 	dropbear/src/fake-rfc2553.c \
+ 	dropbear/src/curve25519.c \
++	dropbear/src/ed25519.c \
++	dropbear/src/gened25519.c \
+ 	dropbear/src/chachapoly.c \
+ 	dropbear/src/ltc_prng.c \
+ 	dropbear/src/ecc.c \
+@@ -108,6 +110,7 @@ CSRCS += \
+ 	dropbear/src/svr-kex.c \
+ 	dropbear/src/svr-auth.c \
+ 	dropbear/src/svr-authpasswd.c \
++	dropbear/src/svr-authpubkey.c \
+ 	dropbear/src/svr-session.c \
+ 	dropbear/src/svr-service.c \
+ 	dropbear/src/svr-runopts.c \
+@@ -183,6 +186,7 @@ $(DROPBEAR_UNPACKNAME): $(DROPBEAR_ZIP)
+ 	$(Q) $(PATCH) -s -N -l -p1 -d $(DROPBEAR_UNPACKNAME) -i $(APPDIR)$(DELIM)netutils$(DELIM)dropbear$(DELIM)patch$(DELIM)0002-use-nuttx-passwd-auth.patch; true
+ 	$(Q) $(PATCH) -s -N -l -p1 -d $(DROPBEAR_UNPACKNAME) -i $(APPDIR)$(DELIM)netutils$(DELIM)dropbear$(DELIM)patch$(DELIM)0003-allow-localoptions-to-override-tracking-malloc.patch; true
+ 	$(Q) $(PATCH) -s -N -l -p1 -d $(DROPBEAR_UNPACKNAME) -i $(APPDIR)$(DELIM)netutils$(DELIM)dropbear$(DELIM)patch$(DELIM)0004-use-nuttx-unused-macro.patch; true
++	$(Q) $(PATCH) -s -N -l -p1 -d $(DROPBEAR_UNPACKNAME) -i $(APPDIR)$(DELIM)netutils$(DELIM)dropbear$(DELIM)patch$(DELIM)0005-skip-pubkey-perm-check.patch; true
+ 	@echo "Generating default_options_guard.h"
+ 	$(Q) sh $(DROPBEAR_UNPACKNAME)$(DELIM)src$(DELIM)ifndef_wrapper.sh \
+ 		< $(DROPBEAR_UNPACKNAME)$(DELIM)src$(DELIM)default_options.h \
+diff --git a/netutils/dropbear/patch/0005-skip-pubkey-perm-check.patch b/netutils/dropbear/patch/0005-skip-pubkey-perm-check.patch
+new file mode 100644
+index 000000000..0668fd3ec
+--- /dev/null
++++ b/netutils/dropbear/patch/0005-skip-pubkey-perm-check.patch
+@@ -0,0 +1,14 @@
++--- a/src/svr-authpubkey.c
+++++ b/src/svr-authpubkey.c
++@@ -576,7 +576,11 @@ static int checkpubkeyperms() {
++ 	int ret = DROPBEAR_SUCCESS;
++ 
++ 	TRACE(("enter checkpubkeyperms"))
++ 
+++	/* NuttX: no real filesystem ownership/permission bits (LittleFS stat
+++	 * reports mode 0777 when no attr is stored), so skip the check. */
+++	return DROPBEAR_SUCCESS;
+++
++ 	/* Walk back up path checking permissions, stopping at either homedir,
++ 	 * or root if the path is outside of the homedir. */
++ 	while ((sep = strrchr(path, '/')) != NULL) {
+diff --git a/netutils/dropbear/port/localoptions.h b/netutils/dropbear/port/localoptions.h
+index 28ac5a3b5..328ca36c4 100644
+--- a/netutils/dropbear/port/localoptions.h
++++ b/netutils/dropbear/port/localoptions.h
+@@ -31,8 +31,8 @@
+ #  define DROPBEAR_SVR_MULTIUSER 0
+ #endif
+ 
+-#define DROPBEAR_SVR_PASSWORD_AUTH 1
+-#define DROPBEAR_SVR_PUBKEY_AUTH 0
++#define DROPBEAR_SVR_PASSWORD_AUTH 0
++#define DROPBEAR_SVR_PUBKEY_AUTH 1
+ #define DROPBEAR_SVR_PUBKEY_OPTIONS 0
+ 
+ #define DROPBEAR_REEXEC 0
+@@ -49,7 +49,7 @@
+ #define DROPBEAR_DSS 0
+ #define DROPBEAR_RSA 0
+ #define DROPBEAR_ECDSA 1
+-#define DROPBEAR_ED25519 0
++#define DROPBEAR_ED25519 1
+ #define DROPBEAR_SK_KEYS 0
+ #define DROPBEAR_ECC_256 1
+ #define DROPBEAR_ECC_384 0
+diff --git a/netutils/dropbear/port/nuttx_auth.c b/netutils/dropbear/port/nuttx_auth.c
+index 83becdcae..4eb5e11ff 100644
+--- a/netutils/dropbear/port/nuttx_auth.c
++++ b/netutils/dropbear/port/nuttx_auth.c
+@@ -27,7 +27,7 @@
+ 
+ static struct passwd g_dropbear_pw;
+ static char g_dropbear_name[64];
+-static char g_dropbear_dir[] = "/";
++static char g_dropbear_dir[] = "/data/home/intercom";
+ static char g_dropbear_shell[] = "/bin/sh";
+ static char g_dropbear_password_marker[] = "x";
+ 
