@@ -21,9 +21,9 @@ export NUTTX_VENV_PATH="/opt/src/venv"
 export NUTTX_HOST_TOOLS_PATH="/opt/src/host-tools"
 export NUTTX_SERIAL_PORT="/dev/ttyUSB0"
 export NUTTX_BOARD_CONFIG="esp32s3-devkit:ksta_softap"
-# Фрагмент dropbear SSH (Фаза 3). Фрагмент платы N32R8V
+# Доп. фрагменты (Фаза 2+), разделённые пробелами. Фрагмент платы N32R8V
 # (esp32s3-n32r8v.frag) применяется nuttx_configure_protected автоматически.
-export NUTTX_CONFIG_FRAGMENT="${INTERCOM_ROOT}/configs/esp32s3-dropbear.frag"
+export NUTTX_CONFIG_FRAGMENT="${INTERCOM_ROOT}/configs/esp32s3-storage.frag ${INTERCOM_ROOT}/configs/esp32s3-wifi.frag ${INTERCOM_ROOT}/configs/esp32s3-dropbear.frag"
 
 export BOOST_SRC_PATH="/home/utopia/boost/src"
 export BOOST_BUILD_PATH="/home/utopia/boost/install"

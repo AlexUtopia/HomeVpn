@@ -79,3 +79,22 @@ KERNEL-режим отложен (см. `STATUS.md` §4.3). PROTECTED (`esp32s3-
 
 Применяется после `make context` (который сбрасывает esp-hal-3rdparty через
 `reset --hard`), в `nuttx_build_protected` → `nuttx_apply_esp_hal_patches`.
+
+### `nuttx-esp32s3-littlefs-strchrnul.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `fs/littlefs/lfs_vfs.c` | LittleFS (VFS-слой) использует `strchrnul()` при разборе mount-опций, а ESP32-S3 ROM её **не содержит**, при этом arch выбирает `LIBC_PREVENT_STRCHRNUL_KERNEL` (ждёт ROM-версию) → undefined reference. Фикс: эквивалентный ручной скан вместо `strchrnul()`. |
+
+### `nuttx-esp32s3-autowifi-initrc.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `boards/xtensa/esp32s3/common/src/etc/init.d/init.rc` | NxInit-конфиг: `service console sh` → `service console nsh`. `sh` (`sh_main` → `nsh_system_ctty`) **не** вызывает `nsh_initialize`, поэтому rcS-скрипты не запускаются при boot; `nsh` (`nsh_main`) вызывает `nsh_initialize` (rc.sysinit + rcS). |
+
+### `nuttx-esp32s3-autowifi-rcs.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `boards/xtensa/esp32s3/common/src/etc/init.d/rcS` | При `CONFIG_NETINIT_NETLOCAL` добавить автоподъём Wi-Fi: `ifup wlan0` + `wapi reconnect wlan0` (креды из `/data/wapi.conf`) + `renew wlan0` (DHCP) + `dropbear &`. |
+
+> Креды Wi-Fi (SSID/пароль) **не** хранятся в конфиге/патчах — они лежат в
+> `/data/wapi.conf` (JSON, пишется через `wapi save_config` на writable-флешке
+> LittleFS). См. `configs/esp32s3-storage.frag` и `configs/esp32s3-wifi.frag`.

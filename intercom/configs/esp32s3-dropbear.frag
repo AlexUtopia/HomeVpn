@@ -58,11 +58,10 @@ CONFIG_FS_LINKS=y
 CONFIG_NETUTILS_DROPBEAR=y
 CONFIG_NSH_DROPBEAR=y
 CONFIG_NETUTILS_DROPBEAR_PORT=22
-# Host-key на writable tmpfs (/tmp): dropbear сам генерирует ECDSA P-256 при
-# старте (NETUTILS_DROPBEAR_GENERATE_HOSTKEY=y). Ключ не переживает reboot —
-# для клиента: ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null.
-# (Персистентный ключ — позже, на writable FS /data.)
-CONFIG_NETUTILS_DROPBEAR_HOSTKEY_PATH="/tmp/dropbear_ecdsa_host_key"
+# Host-key на writable-флешке /data (LittleFS): dropbear сам генерирует ECDSA
+# P-256 при первом старте (NETUTILS_DROPBEAR_GENERATE_HOSTKEY=y) и сохраняет —
+# ключ переживает reboot (нет смены host-key, StrictHostKeyChecking не нужен).
+CONFIG_NETUTILS_DROPBEAR_HOSTKEY_PATH="/data/dropbear_ecdsa_host_key"
 
 # --- /etc/passwd генерируется на этапе сборки (read-only ROMFS) ---
 CONFIG_BOARD_ETC_ROMFS_PASSWD_ENABLE=y

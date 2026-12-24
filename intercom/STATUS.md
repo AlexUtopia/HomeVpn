@@ -799,3 +799,41 @@ UserKnownHostsFile=/dev/null`. Пароль `root` хэшируется на э�
 KERNEL-режима конфликтовал с psram-heapcaps). Плюс стаб host-инструмента
 `/opt/src/host-tools/bin/kconfig-tweak` (`sethost.sh` требует его, kconfig-
 frontends не установлен) — аналог уже имеющегося стаба `kconfig-merge`.
+
+## 12. Wi-Fi + SSH автозапуск, креды на writable-флешке (✅ 2026-12-24)
+
+**Результат:** холодный boot **без единой ручной команды** → Wi-Fi STA
+ассоциируется (креды из `/data/wapi.conf`) → DHCP `192.168.0.157` → dropbear
+на `:22` → `ssh root@...` работает. Креды Wi-Fi и host-key SSH лежат на
+LittleFS (`/data`), а **не** в конфиге/коммите.
+
+**Writable-флешка `/data`** (фрагмент `esp32s3-storage.frag`):
+`CONFIG_ESP32S3_SPIFLASH_LITTLEFS=y` — auto-bringup монтирует LittleFS на
+`/data` поверх storage-MTD (1 МБ @ `0x200000`) через `board_spiflash_init()`
+(`setup_littlefs`, с `forceformat` на первое монтирование). Там лежат:
+`wapi.conf` (креды) и `dropbear_ecdsa_host_key` (переживает reboot — больше
+не нужен `StrictHostKeyChecking=no`).
+
+**Загрузка кредов из файла** (фрагмент `esp32s3-wifi.frag`):
+`CONFIG_WIRELESS_WAPI_INITCONF=y` (команды `wapi reconnect`/`save_config`,
+JSON через cJSON) + `CONFIG_NETINIT_NETLOCAL=y` (netinit — только локально,
+сеть поднимается скриптом). Первичная настройка один раз:
+`wapi essid`+`wapi psk`+`wapi save_config` → пишет `/data/wapi.conf`.
+
+**Автозапуск — два патча:**
+- `nuttx-esp32s3-autowifi-initrc.patch`: `init.rc` `service console sh` →
+  `nsh`. Иначе boot запускает `sh` (`sh_main`→`nsh_system_ctty`), который
+  **не** вызывает `nsh_initialize` → rcS не выполняется (выяснено: rcS молча
+  не запускался, wlan0 оставался DOWN).
+- `nuttx-esp32s3-autowifi-rcs.patch`: в rcS при `NETINIT_NETLOCAL` —
+  `ifup wlan0` + `wapi reconnect wlan0` + `renew wlan0` + `dropbear &`.
+
+**LittleFS фикс:** `nuttx-esp32s3-littlefs-strchrnul.patch` — `strchrnul()`
+нет в ESP32-S3 ROM, а arch выбирает `LIBC_PREVENT_STRCHRNUL_KERNEL` (ждёт
+ROM-версию) → undefined reference в `lfs_vfs.c`. Заменён ручным сканом.
+
+**dropbear host-key** перенесён с `/tmp` (tmpfs) на `/data` (персистентный);
+`CONFIG_NETUTILS_DROPBEAR_HOSTKEY_PATH="/data/dropbear_ecdsa_host_key"`.
+
+**Сборочный скрипт:** `nuttx_configure_protected` применяет список фрагментов
+(`NUTTX_CONFIG_FRAGMENT` — пробел-разделённый: `storage wifi dropbear`).

@@ -1,0 +1,19 @@
+diff --git a/boards/xtensa/esp32s3/common/src/etc/init.d/rcS b/boards/xtensa/esp32s3/common/src/etc/init.d/rcS
+index c20d90340c..ef7fa2d11e 100644
+--- a/boards/xtensa/esp32s3/common/src/etc/init.d/rcS
++++ b/boards/xtensa/esp32s3/common/src/etc/init.d/rcS
+@@ -35,3 +35,14 @@ adbd &
+ #ifdef CONFIG_SYSTEM_FASTBOOTD
+ fastbootd &
+ #endif
++
++#ifdef CONFIG_NETINIT_NETLOCAL
++/* Bring up WiFi STA (credentials from /data/wapi.conf) and get an IP via
++ * DHCP, then start the SSH server. netinit is in "local" mode, so the
++ * network is brought up here instead.
++ */
++ifup wlan0
++wapi reconnect wlan0
++renew wlan0
++dropbear &
++#endif

@@ -211,10 +211,16 @@ function nuttx_configure_protected() {
         cat "${PROTECTED_BASE_FRAG}" >> .config
     fi
 
-    # Доп. фрагмент (Wi-Fi/BLE/C++/dropbear) — опционально.
-    if [[ -n "${NUTTX_CONFIG_FRAGMENT:-}" && -f "${NUTTX_CONFIG_FRAGMENT}" ]]; then
-        cat "${NUTTX_CONFIG_FRAGMENT}" >> .config
-    fi
+    # Доп. фрагменты (Wi-Fi/dropbear/BLE/C++) — опционально. Список,
+    # разделённый пробелами (один путь тоже работает).
+    local frag
+    for frag in ${NUTTX_CONFIG_FRAGMENT:-}; do
+        if [[ -f "${frag}" ]]; then
+            cat "${frag}" >> .config
+        else
+            echo "WARN: config fragment not found: ${frag}" >&2
+        fi
+    done
 
     make olddefconfig || return $?
 

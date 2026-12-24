@@ -1,0 +1,13 @@
+diff --git a/boards/xtensa/esp32s3/common/src/etc/init.d/init.rc b/boards/xtensa/esp32s3/common/src/etc/init.d/init.rc
+index d3409b16fa..ab7d877177 100644
+--- a/boards/xtensa/esp32s3/common/src/etc/init.d/init.rc
++++ b/boards/xtensa/esp32s3/common/src/etc/init.d/init.rc
+@@ -23,7 +23,7 @@
+ #include <nuttx/config.h>
+ 
+ #ifdef CONFIG_SYSTEM_NSH
+-service console sh
++service console nsh
+    console
+    restart_period 1000
+ #endif

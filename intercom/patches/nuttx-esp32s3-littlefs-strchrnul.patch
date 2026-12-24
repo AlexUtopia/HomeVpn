@@ -1,0 +1,23 @@
+diff --git a/fs/littlefs/lfs_vfs.c b/fs/littlefs/lfs_vfs.c
+index 432ed79944..d770b9ae42 100644
+--- a/fs/littlefs/lfs_vfs.c
++++ b/fs/littlefs/lfs_vfs.c
+@@ -1696,7 +1696,17 @@ static int littlefs_bind(FAR struct inode *driver, FAR const void *data,
+ 
+       while (*p != '\0')
+         {
+-          FAR const char *end = strchrnul(p, ',');
++          /* strchrnul() is not in the ESP32-S3 ROM, and the arch selects
++           * LIBC_PREVENT_STRCHRNUL_KERNEL (expects the ROM version), so
++           * avoid it here with an equivalent manual scan.
++           */
++
++          FAR const char *end = p;
++          while (*end != '\0' && *end != ',')
++            {
++              end++;
++            }
++
+           size_t len = end - p;
+ 
+           if (len == LITTLEFS_OPTLEN("autoformat") &&
