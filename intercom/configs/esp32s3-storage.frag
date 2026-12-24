@@ -8,3 +8,10 @@
 # LittleFS вместо дефолтного SmartFS/SPIFFS (wear-leveling + устойчивость к
 # обрыву питания). setup_littlefs() при первом монтировании форматирует сам.
 CONFIG_ESP32S3_SPIFLASH_LITTLEFS=y
+
+# POSIX-права (mode/uid/gid) на LittleFS — хранятся в custom-атрибутах.
+# Нужно, чтобы dropbear проверял права authorized_keys штатно (checkpubkeyperms),
+# без патча-заглушки. FS_LITTLEFS_ATTR_UPDATE уже выбран (default y).
+CONFIG_SCHED_USER_IDENTITY=y
+CONFIG_PSEUDOFS_ATTRIBUTES=y
+CONFIG_FS_PERMISSION=y

@@ -105,9 +105,14 @@ SSH по ed25519-ключу, парольная аутентификация о�
 | Файл | Что делает |
 |---|---|
 | `netutils/dropbear/port/localoptions.h` | `DROPBEAR_SVR_PUBKEY_AUTH 0→1`, `DROPBEAR_SVR_PASSWORD_AUTH 1→0`, `DROPBEAR_ED25519 0→1`. |
-| `netutils/dropbear/Makefile` | Добавить в CSRCS: `ed25519.c`, `gened25519.c`, `svr-authpubkey.c`; применить `patch/0005-skip-pubkey-perm-check.patch`. |
+| `netutils/dropbear/Makefile` | Добавить в CSRCS: `ed25519.c`, `gened25519.c`, `svr-authpubkey.c`. |
 | `netutils/dropbear/port/nuttx_auth.c` | `g_dropbear_dir` `/` → `/data/home/intercom` (→ `~/.ssh/authorized_keys` = `/data/home/intercom/.ssh/authorized_keys`). |
-| `netutils/dropbear/patch/0005-skip-pubkey-perm-check.patch` | (новый) Пропустить `checkpubkeyperms` — у LittleFS `stat` отдаёт mode 0777, dropbear отклонил бы ключ. |
+
+Права `authorized_keys` проверяются **штатно** (`checkpubkeyperms`), без
+заглушки: для этого в `esp32s3-storage.frag` включены `CONFIG_SCHED_USER_IDENTITY`,
+`PSEUDOFS_ATTRIBUTES`, `FS_PERMISSION` (`FS_LITTLEFS_ATTR_UPDATE` уже y) — LittleFS
+хранит mode/uid/gid в custom-атрибутах. После загрузки ключа:
+`chmod 700 /data/home/intercom{,.ssh}` + `chmod 600 authorized_keys`.
 
 Загрузка ключа (первичная): `ssh-keygen -t ed25519 -f ~/.ssh/intercom`, затем
 `echo "<pubkey>" > /data/home/intercom/.ssh/authorized_keys` в NSH (нужен

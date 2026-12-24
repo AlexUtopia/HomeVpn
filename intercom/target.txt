@@ -1,6 +1,6 @@
 Итоговый план сборки NuttX 13.1.1 для ESP32-S3-DevKit (ESP32-S3-WROOM-2 N32R8)
 1. Цель
-Собрать NuttX в режиме KERNEL для платы esp32s3-devkit, поднять Wi-Fi (STA UtopiaNet) + BLE, консоль NSH, SSH (dropbear), и запустить из LittleFS отдельное ELF-приложение intercom — TCP-эхо-сервер на C++20 + boost::asio 1.93.0 + корутины. Критерий успеха: TCP-эхо с хоста и SSH-вход с хоста.
+Собрать NuttX в режиме KERNEL для платы esp32s3-devkit, поднять Wi-Fi (STA <SSID>) + BLE, консоль NSH, SSH (dropbear), и запустить из LittleFS отдельное ELF-приложение intercom — TCP-эхо-сервер на C++20 + boost::asio 1.93.0 + корутины. Критерий успеха: TCP-эхо с хоста и SSH-вход с хоста.
 2. Целевая конфигурация
 Параметр	Значение
 Ядро	apache/nuttx @ nuttx-13.1.1
@@ -37,7 +37,7 @@ Boost::asio — POSIX-режим (pthread + BSD-sockets); корутины — �
 - Прошивка make flash ESPTOOL_PORT=/dev/ttyUSB0 ESPTOOL_BINDIR=./.
 - Критерий: NSH отвечает по USB.
 Фаза 2 — сеть + Wi-Fi STA + BLE (п.1.3, 1.3.1)
-- Включить NET/TCP/sockets/ARP, Wi-Fi STA (SMP), DHCP-клиент, wapi; credentials UtopiaNet/utopia4815162342 в авто-инициализации (rc-скрипты ROMFS).
+- Включить NET/TCP/sockets/ARP, Wi-Fi STA (SMP), DHCP-клиент, wapi; credentials <SSID>/<PSK> в авто-инициализации (rc-скрипты ROMFS).
 - Включить BLE (CONFIG_WIRELESS_BLUETOOTH, ESP32-S3 BLE host/controller).
 - Критерий: ifconfig даёт IP по DHCP, плата пингуется.
 - ⚠️ Главный риск: Wi-Fi+BLE в KERNEL-режиме нестандартно (fallback на PROTECTED исключён по решению).

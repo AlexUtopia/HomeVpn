@@ -12,7 +12,7 @@
 
 Собрать NuttX для платы **ESP32-S3-DevKit** (модуль **ESP32-S3-WROOM-2-N32R8**:
 octal flash 32 МБ + octal PSRAM 8 МБ) в режиме сборки **KERNEL**, с Wi-Fi (STA
-`UtopiaNet`), BLE, консолью NSH, SSH (dropbear) и отдельным ELF-приложением
+`<SSID>`), BLE, консолью NSH, SSH (dropbear) и отдельным ELF-приложением
 `intercom` (TCP-echo на C++20 + boost::asio + корутины).
 
 ## 2. Окружение
@@ -820,6 +820,25 @@ JSON через cJSON) + `CONFIG_NETINIT_NETLOCAL=y` (netinit — только �
 сеть поднимается скриптом). Первичная настройка один раз:
 `wapi essid`+`wapi psk`+`wapi save_config` → пишет `/data/wapi.conf`.
 
+**Формат `/data/wapi.conf`** (JSON, по одному объекту на интерфейс):
+```json
+{"wlan0":{"mode":2,"auth":8,"cmode":8,"alg":3,"ssid":"<SSID>","bssid":"<AP-MAC>","psk":"<PSK>"}}
+```
+Поля (маппятся в `struct wpa_wconfig_s`, `apps/include/wireless/wapi.h`):
+
+| Поле | Тип | Значение | Что это |
+|---|---|---|---|
+| `mode` | int | 2 | `sta_mode`, `IW_MODE_INFRA` (Infrastructure) |
+| `auth` | int | 8 | `auth_wpa`, битовая маска `IW_AUTH_WPA_VERSION_*`: WPA=2, WPA2=4, WPA3=8 |
+| `cmode` | int | 8 | `cipher_mode`, `IW_AUTH_CIPHER_CCMP` |
+| `alg` | int | 3 | `alg`, `WPA_ALG_CCMP` |
+| `ssid` | str | `<SSID>` | имя сети |
+| `bssid` | str | `<AP-MAC>` | MAC точки (заполняется после ассоциации) |
+| `psk` | str | `<PSK>` | пароль (plaintext — файл лежит на writable-флешке, не в git) |
+
+Пишется `wapi save_config wlan0`, читается `wapi reconnect wlan0`
+(`wapi_load_config` → `wpa_driver_wext_associate`).
+
 **Автозапуск — два патча:**
 - `nuttx-esp32s3-autowifi-initrc.patch`: `init.rc` `service console sh` →
   `nsh`. Иначе boot запускает `sh` (`sh_main`→`nsh_system_ctty`), который
@@ -848,12 +867,17 @@ ROM-версию) → undefined reference в `lfs_vfs.c`. Заменён руч�
 - `localoptions.h`: `DROPBEAR_SVR_PUBKEY_AUTH=1`, `DROPBEAR_SVR_PASSWORD_AUTH=0`,
   `DROPBEAR_ED25519=1`.
 - `Makefile`: в CSRCS добавлены `ed25519.c`, `gened25519.c`, `svr-authpubkey.c`
-  (порт не компилировал их — undefined `svr_auth_pubkey`/`gen_ed25519_priv_key`),
-  + применение `patch/0005-skip-pubkey-perm-check.patch`.
+  (порт не компилировал их — undefined `svr_auth_pubkey`/`gen_ed25519_priv_key`).
 - `nuttx_auth.c`: `g_dropbear_dir` `/` → `/data/home/intercom` (authorized_keys
   = `~/.ssh/authorized_keys` = `/data/home/intercom/.ssh/authorized_keys`).
-- `patch/0005-…`: пропустить `checkpubkeyperms` (LittleFS `stat` отдаёт mode
-  0777 → dropbear отклонил бы ключ).
+
+**Права authorized_keys — штатно (без заглушки).** Включены
+`CONFIG_SCHED_USER_IDENTITY` + `PSEUDOFS_ATTRIBUTES` + `FS_PERMISSION`
+(`FS_LITTLEFS_ATTR_UPDATE` уже y) → LittleFS хранит mode/uid/gid в custom-атрибутах,
+NSH `chmod` работает. dropbear проверяет права штатным `checkpubkeyperms`:
+`chmod 700 /data/home/intercom{,.ssh}` + `chmod 600 authorized_keys` → вход по
+ключу ок; при 777 — `Permission denied (publickey)` (проверено). Заглушка
+`patch/0005-skip-pubkey-perm-check` **откачена**.
 
 **Ключ/каталог:** `/data/home/intercom/.ssh/authorized_keys` — подготовлен под
 **отдельного пользователя** (следующий шаг). Первичная загрузка — по UART:

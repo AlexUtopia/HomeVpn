@@ -1,5 +1,5 @@
 diff --git a/netutils/dropbear/Makefile b/netutils/dropbear/Makefile
-index f36398088..345687a76 100644
+index f36398088..b174e7942 100644
 --- a/netutils/dropbear/Makefile
 +++ b/netutils/dropbear/Makefile
 @@ -82,6 +82,8 @@ CSRCS += \
@@ -19,34 +19,6 @@ index f36398088..345687a76 100644
  	dropbear/src/svr-session.c \
  	dropbear/src/svr-service.c \
  	dropbear/src/svr-runopts.c \
-@@ -183,6 +186,7 @@ $(DROPBEAR_UNPACKNAME): $(DROPBEAR_ZIP)
- 	$(Q) $(PATCH) -s -N -l -p1 -d $(DROPBEAR_UNPACKNAME) -i $(APPDIR)$(DELIM)netutils$(DELIM)dropbear$(DELIM)patch$(DELIM)0002-use-nuttx-passwd-auth.patch; true
- 	$(Q) $(PATCH) -s -N -l -p1 -d $(DROPBEAR_UNPACKNAME) -i $(APPDIR)$(DELIM)netutils$(DELIM)dropbear$(DELIM)patch$(DELIM)0003-allow-localoptions-to-override-tracking-malloc.patch; true
- 	$(Q) $(PATCH) -s -N -l -p1 -d $(DROPBEAR_UNPACKNAME) -i $(APPDIR)$(DELIM)netutils$(DELIM)dropbear$(DELIM)patch$(DELIM)0004-use-nuttx-unused-macro.patch; true
-+	$(Q) $(PATCH) -s -N -l -p1 -d $(DROPBEAR_UNPACKNAME) -i $(APPDIR)$(DELIM)netutils$(DELIM)dropbear$(DELIM)patch$(DELIM)0005-skip-pubkey-perm-check.patch; true
- 	@echo "Generating default_options_guard.h"
- 	$(Q) sh $(DROPBEAR_UNPACKNAME)$(DELIM)src$(DELIM)ifndef_wrapper.sh \
- 		< $(DROPBEAR_UNPACKNAME)$(DELIM)src$(DELIM)default_options.h \
-diff --git a/netutils/dropbear/patch/0005-skip-pubkey-perm-check.patch b/netutils/dropbear/patch/0005-skip-pubkey-perm-check.patch
-new file mode 100644
-index 000000000..0668fd3ec
---- /dev/null
-+++ b/netutils/dropbear/patch/0005-skip-pubkey-perm-check.patch
-@@ -0,0 +1,14 @@
-+--- a/src/svr-authpubkey.c
-++++ b/src/svr-authpubkey.c
-+@@ -576,7 +576,11 @@ static int checkpubkeyperms() {
-+ 	int ret = DROPBEAR_SUCCESS;
-+ 
-+ 	TRACE(("enter checkpubkeyperms"))
-+ 
-++	/* NuttX: no real filesystem ownership/permission bits (LittleFS stat
-++	 * reports mode 0777 when no attr is stored), so skip the check. */
-++	return DROPBEAR_SUCCESS;
-++
-+ 	/* Walk back up path checking permissions, stopping at either homedir,
-+ 	 * or root if the path is outside of the homedir. */
-+ 	while ((sep = strrchr(path, '/')) != NULL) {
 diff --git a/netutils/dropbear/port/localoptions.h b/netutils/dropbear/port/localoptions.h
 index 28ac5a3b5..328ca36c4 100644
 --- a/netutils/dropbear/port/localoptions.h

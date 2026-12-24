@@ -62,7 +62,8 @@ CONFIG_NETUTILS_DROPBEAR_PORT=22
 # nuttx-apps-dropbear-pubkey.patch localoptions.h выставляет
 # DROPBEAR_SVR_PUBKEY_AUTH=1, DROPBEAR_SVR_PASSWORD_AUTH=0, DROPBEAR_ED25519=1.
 # authorized_keys: ~/.ssh/authorized_keys, где ~ = pw_dir = /data/home/intercom
-# (nuttx_auth.c). Права не проверяются (патч 0005-skip-pubkey-perm-check).
+# (nuttx_auth.c). Права проверяются штатно (FS_PERMISSION, см. storage.frag):
+# chmod 700 /data/home/intercom{,.ssh} + chmod 600 authorized_keys.
 
 # --- длинная командная строка (запись authorized_keys через echo) ---
 # ed25519-ключ (97 симв.) не влезает в дефолтный LINE_MAX=80; нужно >97 для
@@ -74,9 +75,7 @@ CONFIG_LINE_MAX=256
 # ключ переживает reboot (нет смены host-key, StrictHostKeyChecking не нужен).
 CONFIG_NETUTILS_DROPBEAR_HOSTKEY_PATH="/data/dropbear_ecdsa_host_key"
 
-# --- /etc/passwd генерируется на этапе сборки (read-only ROMFS) ---
-CONFIG_BOARD_ETC_ROMFS_PASSWD_ENABLE=y
-CONFIG_BOARD_ETC_ROMFS_PASSWD_USER="root"
-# root-пароль для SSH (>=8 символов: заглавная/строчная/цифра/спецсимвол).
-# Хэшируется PBKDF2-HMAC-SHA256 на этапе сборки (plaintext не попадает в прошивку).
-CONFIG_BOARD_ETC_ROMFS_PASSWD_PASSWORD="Utopia2026!"
+# --- /etc/passwd НЕ генерируется ---
+# Парольная аутентификация отключена (DROPBEAR_SVR_PASSWORD_AUTH=0, только
+# ключи), поэтому root-пароль и генерация /etc/passwd не нужны. FSUTILS_PASSWD
+# остаётся (его требует Kconfig dropbear), но passwd_verify не вызывается.
