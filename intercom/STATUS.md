@@ -1,6 +1,6 @@
 # NuttX + Wi-Fi на ESP32-S3-DevKit — статус
 
-Дата: 2026-12-19 (обновлено 2026-12-20)
+Дата: 2026-12-19 (обновлено 2026-12-24)
 
 > **ТЕКУЩЕЕ РЕШЕНИЕ (2026-12-20):** KERNEL-режим **отложен** — Wi-Fi в KERNEL
 > упирается в глубокий баг windowed-ABI + WCL/PMS + user-heap (`PC=0xdeadbeef`,
@@ -589,19 +589,91 @@ intercom/
   mbedtls на kernel heap нельзя — исчерпание → SIGSEGV в `iob_add_queue`).
   Routing в `free()` корректен (память не теряется). Фикс — убран лог в
   `heap_caps.c` (патч `esp-hal-3rdparty-protected-crossheap-log.patch`).
-- **⚠️ SIGSEGV при DHCP (`renew wlan0`)**: после `wapi psk`/`essid` (STA connect
-  с флудом cross-heap) `renew` (DHCP) даёт `esp32s3_userfault_abort: SIGSEGV task
-  wifi: EXCCAUSE=28 (LoadStoreError) EXCVADDR=0 PC=4207c7af` = `iob_add_queue`
-  (mm/iob/iob_add_queue.c:89/96, null `qh_tail` при `qh_head != NULL`). Это
-  несогласованность IOB-очереди в RX-пути (не связана с mbedtls/heap).
-  Диагностика: `wifi`-задача — kernel-thread в user world (world 1), поэтому
+- **🔴 SIGSEGV при DHCP (`renew wlan0`) — upstream-баг, НЕ наша регрессия.**
+  Корень локализован точно (JTAG + программная инструментация fault-хендлера,
+  2026-12-24, см. ниже). После `wapi psk`/`essid` (STA connect с флудом
+  cross-heap) `renew` (DHCP) даёт `esp32s3_userfault_abort: SIGSEGV task wifi:
+  EXCCAUSE=28 EXCVADDR=0 PC=4207b7f0` = `iob_add_queue`. **EXCCAUSE 28 =
+  LoadProhibited** (не LoadStoreError). Краш — в цикле обхода цепочки
+  `iob_add_queue+0x24` (`l32i.n a11,a8,0`) при `A8=0` (NULL). Не связан с
+  mbedtls/heap/PSRAM. Детальный разбор — подраздел «Корень SIGSEGV iob_add_queue».
+  `wifi`-задача — kernel-thread в user world (world 1, `PS.UM=1`), поэтому
   kernel `syslog`/`_err`-хуки в `iob_add_queue` не выводят; `SCHED_BACKTRACE`/
   `DEBUG_ASSERTIONS`/`ALLSYMS` ломают ранний boot (чувствительность к раскладке,
-  как в KERNEL §4.3); OpenOCD не собран (JTAG `303a:1001` есть). Для caller нужен
-  JTAG-бэк-трейс или точечный анализ RX-пути (ipfrag/icmp/arp/neighbor/netpoll).
+  как в KERNEL §4.3).
 
-**Следующий шаг (Wi-Fi):** разобраться с SIGSEGV в `iob_add_queue` при DHCP
-(нужен caller — JTAG/OpenOCD), затем до ping, затем BLE / libc++ / dropbear.
+### Чистый эксперимент `ksta_softap` (✅ 2026-12-24): воспроизведено на vanilla master
+
+**Цель:** проверить, воспроизводится ли SIGSEGV `iob_add_queue` без наших
+патчей (PSRAM-user-heap и crossheap-log) и без PSRAM. Итог: **воспроизводится** →
+это баг апстрима (регрессия в PROTECTED-нетворкинге), а не следствие наших
+правок.
+
+- **База:** nuttx master `1cc0cbb740`, конфиг `esp32s3-devkit:ksta_softap` +
+  board `WROOM2N32R8V` + `FLASH_MODE_OCT` + `SIMPLE_BOOT=y` + `KERNEL_OFFSET=0x0`.
+  Тулчейн только `xtensa-esp-elf-14.2.0_20241119`.
+- **Link error `_data_start/_data_end`** (Simple Boot + PROTECTED): `bootloader_esp32s3.o`
+  (`bootloader_init`, `assert(&_data_start <= &_data_end)`) требует символы,
+  определённые только в FLAT-линкере `esp32s3_sections.ld` (PROTECTED-ветка
+  `Make.defs` подключает лишь `protected_memory.ld`+`kernel-space.ld`). `assert`
+  активен только при `!NDEBUG`. Обход — **`CONFIG_NDEBUG=y`** (конфиг, не кодовый
+  патч); esp-hal-3rdparty не отслеживает CFLAGS → нужен полный `make clean`.
+- **Результат:** `nsh>` грузится, `Octal Flash Mode Enabled`, `free`/`ifconfig`/
+  `ifup wlan0`/`wapi psk`/`wapi essid` OK. STA ассоциируется (флуд cross-heap —
+  штатно, лог подавляется только нашим патчем). **`renew wlan0` → тот же SIGSEGV
+  `iob_add_queue` (EXCCAUSE=28, PC=4207b7f0, null `qh_tail`)** — без PSRAM и без
+  наших патчей. ⇒ upstream-баг в RX-пути `wlan_rx_done`/`iob_add_queue`.
+
+### Корень SIGSEGV `iob_add_queue` (✅ локализован 2026-12-24)
+
+Диагностика **JTAG + OpenOCD + gdb** развёрнута в `/tmp/opencode/jtag/`:
+- OpenOCD: `/tmp/opencode/jtag/openocd-esp32/bin/openocd` (`esp32s3-builtin.cfg`).
+- gdb: `/tmp/opencode/jtag/xtensa-esp-elf-gdb/bin/xtensa-esp32s3-elf-gdb`.
+- Адаптер `303a:1001` (встроенный USB-JTAG).
+- ⚠️ `monitor reset halt` через встроенный USB-JTAG **сбрасывает сам USB-JTAG
+  периферию чипа** (ресет → ре-энумерация `LIBUSB_ERROR_PIPE`) — gdb рвётся на
+  `continue`. Обход: **программная инструментация** `esp32s3_userfault_abort`
+  (печать `A0/A2/A3/A8/A9` + содержимого очереди через `_alert`), т.к. serial
+  надёжен. После снятия дампа инструментация откачена.
+
+**Дамп краха (instrumented fault-хендлер):**
+```
+SIGSEGV task wifi: EXCCAUSE=28 EXCVADDR=0 PC=4207b848 A0=8202f2c9
+                   A2=3fca8bf0 A3=3fcabf68 A8=0 A9=3fca8bf0
+  iobq[3fcabf68]: qh_head=3fca8d98 qh_tail=3fca8d98
+  head->io_flink=0  tail->io_flink=0  iob(A2)->io_flink=1
+```
+Разбор:
+- **PC** = `iob_add_queue+0x24` (`l32i.n a11,a8,0`) — цикл `while
+  (!IOB_FLAG_TEST(tail, IOB_CHAIN_END)) tail = IOB_LINK_GET(tail)`.
+- **A0 = 0x8202f2c9 → 0x4202f2c9 = `wlan_rx_done`** (`esp_wlan_netdev.c`), бит 30
+  накручен из-за user-world-взгляда на flash. ⇒ caller — **RX-путь**, не TX.
+- **A3 (iobq) = 0x3fcabf68** = `netdev_rx_queue` (RX-очередь lower-half, НЕ `d_txq`).
+- **qh_head = qh_tail = 0x3fca8d98** (один элемент), но **`head->io_flink = 0`** —
+  нет флага `IOB_CHAIN_END` и нет ссылки. Добавляемый буфер `A2=0x3fca8bf0`
+  корректен (`io_flink=1` = `CHAIN_END`).
+- Цикл: `tail = qh_tail = 0x3fca8d98` → `IOB_FLAG_TEST` = 0 (нет флага) →
+  `tail = IOB_LINK_GET = io_flink & ~3 = 0` → чтение `[0]` → **LoadProhibited**.
+
+**Механизм:** элемент очереди (`netdev_rx_queue`) остался с `io_flink=0` (состояние
+после `iob_remove_queue` → `last->io_flink = NULL`), но `qh_head/qh_tail` всё ещё
+указывают на него. RX-очередь наполняется из `wlan_rx_done` (wifi-task) и
+опустошается из `esp_wlan_receive` (netdev-thread) — обе под спинлоком `rx_lock`,
+но **wifi-task работает в user world (`PS.UM=1`)**: привилегированный `rsil` в
+`spin_lock_irqsave` в user-режиме не сериализует доступ с kernel-потоком. SMP
+выключен (одно ядро) ⇒ это не межъядерная гонка, а нарушение блокировки
+user/kernel-world.
+
+**Регрессия:** в iob-рефакторинге (флаг `IOB_CHAIN_END` в младших битах `io_flink`):
+`9a4364d3ce` (low-bit flags), `982f65137b` (walk «до реального конца»),
+`f8c187c1bf` (inline `iob_remove_queue`), `6499890425` (shared ownership) —
+все после `a566134e`. Баг апстрима в PROTECTED-нетворкинге (wifi-драйвер в
+user world делит iob-очередь с kernel).
+
+**Следующий шаг (Wi-Fi):** починить синхронизацию `netdev_rx_queue` между
+user-world wifi-task и kernel netdev-thread (или в апстриме, или локальным
+патчем: например, перенести `rx_lock`-критическую секцию в kernel через syscall,
+либо перевести wifi-task в kernel world). Затем до ping, затем BLE / libc++ / dropbear.
 
 ### PROTECTED+NSH — что сделано (✅ 2026-12-20)
 
