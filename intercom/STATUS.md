@@ -987,3 +987,43 @@ authorized_keys_dir); путь задаётся только через `pw_dir`
 `CONFIG_EXECFUNCS_SYSTEM_SYMTAB` (libc/libm/syscall CSV) линкуется в ядро и
 падает на `undefined reference to strcasecmp/strchrnul/strncasecmp` (user-only
 функции). Нужен свой генератор symtab из `User.map`. См. §7.
+
+## 16. Firewall (iptables/netfilter) (✅ 2026-12-25)
+
+**Результат:** открыты только TCP 22 (SSH), TCP 9000 (intercom), UDP 68
+(DHCP-ответы) и ICMP (ping). Всё прочее входящее — DROP, FORWARD — DROP,
+OUTPUT — ACCEPT. Правила применяются в `rcS` **до** поднятия интерфейса
+(нет окна, когда устройство в сети без фильтра).
+
+**Механизм:** NuttX-овый stateless packet filter:
+- `CONFIG_NET_IPFILTER` (`net/ipfilter/`) — фильтр.
+- `CONFIG_NET_IPTABLES` (`net/netfilter/`) — iptables-совместимый интерфейс.
+- `CONFIG_SYSTEM_IPTABLES` (`system/iptables/`) — builtin-команда `iptables`.
+Фильтр в ядре (`libnet.a`), команда из user-пространства конфигурирует его
+через `socket(NET_SOCK_FAMILY)` + `setsockopt(IPT_SO_SET_REPLACE)` — не требует
+поднятого интерфейса, поэтому работает до `ifup`.
+
+**Файлы:**
+- `configs/esp32s3-firewall.frag` — `NET_IPFILTER` + `NET_IPTABLES` +
+  `SYSTEM_IPTABLES`. Добавлен в `NUTTX_CONFIG_FRAGMENT`.
+- `patches/nuttx-esp32s3-autowifi-rcs.patch` (обновлён) — firewall-блок в
+  `rcS` (`#ifdef CONFIG_SYSTEM_IPTABLES`), перед `#ifdef CONFIG_NETINIT_NETLOCAL`.
+
+**Правила (в rcS):**
+```
+iptables -t filter -P INPUT DROP
+iptables -t filter -P FORWARD DROP
+iptables -t filter -P OUTPUT ACCEPT
+iptables -t filter -A INPUT -p tcp --dport 22 -j ACCEPT
+iptables -t filter -A INPUT -p tcp --dport 9000 -j ACCEPT
+iptables -t filter -A INPUT -p udp --dport 68 -j ACCEPT
+iptables -t filter -A INPUT -p icmp -j ACCEPT
+```
+
+**Проверено:** `ssh` (22) ✓, intercom echo (9000) ✓, `ping` ✓, порты
+80/23/443/8080 — таймаут (DROP) ✓. `iptables -t filter -L` на плате показывает
+цепочки INPUT/FORWARD/OUTPUT и правила.
+
+**Замечание:** фильтр stateless — «established»-трекинга нет; для сервера это
+ок (входящие по `--dport`, ответы идут через OUTPUT ACCEPT). DHCP-продление
+аренды работает (UDP 68 открыт).

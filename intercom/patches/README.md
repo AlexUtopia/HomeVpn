@@ -94,10 +94,15 @@ KERNEL-режим отложен (см. `STATUS.md` §4.3). PROTECTED (`esp32s3-
 | Файл | Что делает |
 |---|---|
 | `boards/xtensa/esp32s3/common/src/etc/init.d/rcS` | При `CONFIG_NETINIT_NETLOCAL` добавить автоподъём Wi-Fi: `ifup wlan0` + `wapi reconnect wlan0` (креды из `/data/wapi.conf`) + `renew wlan0` (DHCP) + `dropbear &`. |
+| `boards/xtensa/esp32s3/common/src/etc/init.d/rcS` | При `CONFIG_SYSTEM_IPTABLES` добавить firewall **до** поднятия сети: `INPUT DROP` (default) + ACCEPT tcp 22/9000, udp 68 (DHCP), icmp (ping); `FORWARD DROP`, `OUTPUT ACCEPT`. |
 
 > Креды Wi-Fi (SSID/пароль) **не** хранятся в конфиге/патчах — они лежат в
 > `/data/wapi.conf` (JSON, пишется через `wapi save_config` на writable-флешке
 > LittleFS). См. `configs/esp32s3-storage.frag` и `configs/esp32s3-wifi.frag`.
+
+> Firewall-конфиг — `configs/esp32s3-firewall.frag` (`NET_IPFILTER` +
+> `NET_IPTABLES` + `SYSTEM_IPTABLES`). Правила в памяти ядра, переприменяются
+> в rcS при каждой загрузке.
 
 ### `nuttx-apps-dropbear-pubkey.patch` (применять к `apache/nuttx-apps`)
 SSH по ed25519-ключу, парольная аутентификация отключена.

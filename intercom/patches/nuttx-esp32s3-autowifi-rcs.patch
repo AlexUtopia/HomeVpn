@@ -1,11 +1,26 @@
 diff --git a/boards/xtensa/esp32s3/common/src/etc/init.d/rcS b/boards/xtensa/esp32s3/common/src/etc/init.d/rcS
-index c20d90340c..ef7fa2d11e 100644
+index c20d90340c..c24878a793 100644
 --- a/boards/xtensa/esp32s3/common/src/etc/init.d/rcS
 +++ b/boards/xtensa/esp32s3/common/src/etc/init.d/rcS
-@@ -35,3 +35,14 @@ adbd &
+@@ -35,3 +35,29 @@ adbd &
  #ifdef CONFIG_SYSTEM_FASTBOOTD
  fastbootd &
  #endif
++
++#ifdef CONFIG_SYSTEM_IPTABLES
++/* Firewall: default-deny incoming traffic, keep only SSH (22), intercom
++ * (9000), DHCP replies (UDP 68) and ICMP (ping).  Applied *before* the
++ * interface is brought up so there is no window where the device is on the
++ * network with unfiltered ports.
++ */
++iptables -t filter -P INPUT DROP
++iptables -t filter -P FORWARD DROP
++iptables -t filter -P OUTPUT ACCEPT
++iptables -t filter -A INPUT -p tcp --dport 22 -j ACCEPT
++iptables -t filter -A INPUT -p tcp --dport 9000 -j ACCEPT
++iptables -t filter -A INPUT -p udp --dport 68 -j ACCEPT
++iptables -t filter -A INPUT -p icmp -j ACCEPT
++#endif
 +
 +#ifdef CONFIG_NETINIT_NETLOCAL
 +/* Bring up WiFi STA (credentials from /data/wapi.conf) and get an IP via
