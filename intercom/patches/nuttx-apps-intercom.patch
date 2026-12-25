@@ -82,30 +82,20 @@ index 000000000..57f4f1013
 +include $(APPDIR)/Application.mk
 diff --git a/examples/intercom/intercom_main.cxx b/examples/intercom/intercom_main.cxx
 new file mode 100644
-index 000000000..8120028f2
+index 000000000..cb0daab01
 --- /dev/null
 +++ b/examples/intercom/intercom_main.cxx
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,87 @@
 +//***************************************************************************
 +// apps/examples/intercom/intercom_main.cxx
 +//
 +// intercom — TCP echo server for NuttX (ESP32-S3, PROTECTED build).
 +//
-+// C++20 + boost::asio (header-only) + coroutines (asio::awaitable / co_spawn).
-+// Listens on TCP port 9000 and echoes every received byte back.
++// C++20 + boost::asio (header-only) + coroutines (asio::awaitable / co_spawn)
++// + exceptions. Listens on TCP port 9000 and echoes every received byte back.
 +//
 +// Boost 1.93 is header-only for asio + system (no compiled libs needed).
 +// Boost headers are picked up via BOOST_INCDIR in the Makefile.
-+//
-+// NOTE (NuttX/Xtensa portability):
-+//   - Exceptions thrown *inside* a coroutine crash the xtensa DWARF unwinder
-+//     (uw_update_context_1 reads context->ra == 0 when unwinding through a
-+//     coroutine frame).  Therefore the coroutines below use the error-code
-+//     form of asio (redirect_error + use_awaitable) instead of throwing.
-+//   - thread_local is not usable: NuttX uses emulated TLS (CONFIG_TLS_EMUTLS)
-+//     while the GNU xtensa toolchain emits native TLS (THREADPTR), which is
-+//     never initialised in the protected user image.  The Makefile forces
-+//     boost::asio to use pthread keys instead (posix_tss_ptr).
 +//
 +// Licensed to the Apache Software Foundation (ASF) under one or more
 +// contributor license agreements.  See the NOTICE file distributed with
@@ -139,65 +129,30 @@ index 000000000..8120028f2
 +constexpr std::size_t kBufferSize = 1024;
 +
 +// Echo all incoming bytes back to the peer until the connection closes.
-+// Uses error_code (not exceptions): a throw inside a coroutine crashes the
-+// xtensa unwinder, so we carry errors explicitly.
 +asio::awaitable<void> echo_session(tcp::socket socket) {
-+  char data[kBufferSize];
-+  boost::system::error_code ec;
-+
-+  for (;;) {
-+    const std::size_t n = co_await socket.async_read_some(
-+        asio::buffer(data, kBufferSize),
-+        asio::redirect_error(asio::use_awaitable, ec));
-+    if (ec) {
-+      break;  // connection reset or other error
++  try {
++    char data[kBufferSize];
++    for (;;) {
++      const std::size_t n = co_await socket.async_read_some(
++          asio::buffer(data, kBufferSize), asio::use_awaitable);
++      if (n == 0) {
++        break;  // orderly shutdown by the peer
++      }
++      co_await asio::async_write(socket, asio::buffer(data, n),
++                                 asio::use_awaitable);
 +    }
-+    if (n == 0) {
-+      break;  // orderly shutdown by the peer
-+    }
-+
-+    co_await asio::async_write(socket, asio::buffer(data, n),
-+                               asio::redirect_error(asio::use_awaitable, ec));
-+    if (ec) {
-+      break;
-+    }
++  } catch (const std::exception& e) {
++    std::fprintf(stderr, "echo_session: %s\n", e.what());
 +  }
 +}
 +
 +asio::awaitable<void> listener() {
 +  const auto executor = co_await asio::this_coro::executor;
-+  boost::system::error_code ec;
-+
-+  // Assemble the acceptor via the non-throwing open/bind/listen overloads:
-+  // the (ex, endpoint) constructor throws, which crashes the xtensa unwinder
-+  // when called inside a coroutine.
-+  tcp::acceptor acceptor(executor);
-+  acceptor.open(tcp::v4(), ec);
-+  if (!ec) {
-+    acceptor.set_option(tcp::acceptor::reuse_address(true), ec);
-+  }
-+  if (!ec) {
-+    acceptor.bind(tcp::endpoint(tcp::v4(), kListenPort), ec);
-+  }
-+  if (!ec) {
-+    acceptor.listen(asio::socket_base::max_listen_connections, ec);
-+  }
-+  if (ec) {
-+    std::fprintf(stderr, "intercom: listen :%u failed: %s\n",
-+                 kListenPort, ec.message().c_str());
-+    co_return;
-+  }
++  tcp::acceptor acceptor(executor, tcp::endpoint(tcp::v4(), kListenPort));
 +  std::fprintf(stdout, "intercom: listening on TCP :%u\n", kListenPort);
 +
 +  for (;;) {
-+    tcp::socket socket = co_await acceptor.async_accept(
-+        asio::redirect_error(asio::use_awaitable, ec));
-+    if (ec) {
-+      std::fprintf(stderr, "intercom: accept failed: %s\n",
-+                   ec.message().c_str());
-+      continue;
-+    }
-+
++    tcp::socket socket = co_await acceptor.async_accept(asio::use_awaitable);
 +    asio::co_spawn(executor, echo_session(std::move(socket)), asio::detached);
 +  }
 +}

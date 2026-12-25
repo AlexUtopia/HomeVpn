@@ -143,7 +143,7 @@ SSH по ed25519-ключу, парольная аутентификация о�
 | `examples/intercom/Kconfig` | (новый) `EXAMPLES_INTERCOM` (tristate, `depends on HAVE_CXX && NET`), progname/priority/stacksize. |
 | `examples/intercom/Make.defs` | (новый) регистрация в `CONFIGURED_APPS`. |
 | `examples/intercom/Makefile` | (новый) `MAINSRC=intercom_main.cxx` + boost include + `-fcoroutines` + `-DBOOST_ASIO_HAS_PTHREADS -DBOOST_ASIO_DISABLE_THREAD_KEYWORD_EXTENSION -DBOOST_ASIO_NO_IOSTREAM`. |
-| `examples/intercom/intercom_main.cxx` | (новый) echo-сервер на `asio::awaitable`; error-code API (`redirect_error`), без бросания исключений в корутинах. |
+| `examples/intercom/intercom_main.cxx` | (новый) echo-сервер на `asio::awaitable`; корутины используют `try/catch` (исключения работают). |
 
 Конфиг-зависимости — в `configs/esp32s3-cxx.frag` (C++-рантайм + `EXAMPLES_INTERCOM=y`).
 Boost 1.93 **header-only** (asio + system не имеют compiled-источников), поэтому
@@ -153,3 +153,18 @@ Boost 1.93 **header-only** (asio + system не имеют compiled-источн�
 > ⚠️ Почему не OOT-ELF/`exec`: в PROTECTED `exec` резолвит символы через user-space
 > таблицу; штатный `CONFIG_EXECFUNCS_SYSTEM_SYMTAB` линкуется в ядро и падает на
 > `strcasecmp/strchrnul/strncasecmp` (user-only). Решили собирать builtin.
+
+### `nuttx-xtensa-cxx-exception-ehframe.patch` (применять к `apache/nuttx`)
+Починка C++-исключений на Xtensa (PROTECTED): без неё любое исключение
+(включая `throw int`) падает в DWARF-анвиндере.
+
+| Файл | Что делает |
+|---|---|
+| `boards/.../common/scripts/user-space.ld` | (из `.rodata` убран `*(.eh_frame)`; добавлена **отдельная** выходная секция `.eh_frame` с `__EH_FRAME_BEGIN__`/`__EH_FRAME_END__` + `KEEP`). Отдельная секция заставляет линкер сделать CIE-merge/FDE-sort; свёртка в `.rodata` давала крэш `strlen(garbage)`. |
+| `libs/libc/misc/lib_cxx_initialize.c` | `__register_frame(__EH_FRAME_BEGIN__)` под `CONFIG_CXX_EXCEPTION && !__KERNEL__` (NuttX не линкует `crtbegin.o`, который это делает штатно). |
+
+Почему это нужно: `_Unwind_Find_FDE()` ищет FDE по спискам, заполняемым
+`__register_frame_info_bases` (обычно из `crtbegin.o`). Без регистрации возвращает
+NULL → крэш `uw_update_context_1` (`context->ra == 0`). Ядру C++-фреймы не нужны,
+поэтому регистрация только user-only, а `kernel-space.ld`/`esp32s3_sections.ld` не
+трогаем (добавление `KEEP` туда ломало загрузку ядра).

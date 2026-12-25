@@ -1,0 +1,72 @@
+diff --git a/boards/xtensa/esp32s3/common/scripts/user-space.ld b/boards/xtensa/esp32s3/common/scripts/user-space.ld
+index eef3e06c74..1f8e03fff2 100644
+--- a/boards/xtensa/esp32s3/common/scripts/user-space.ld
++++ b/boards/xtensa/esp32s3/common/scripts/user-space.ld
+@@ -103,7 +103,6 @@ SECTIONS
+     *(.gcc_except_table.*)
+     *(.gnu.linkonce.e.*)
+     *(.gnu.version_r)
+-    *(.eh_frame)
+ 
+     . = (. + 3) & ~ 3;
+ 
+@@ -142,6 +141,20 @@ SECTIONS
+     . = ALIGN(4);
+   } >UDROM AT>ROM
+ 
++  /* Exception unwind tables.  A dedicated .eh_frame output section lets the
++   * linker merge CIEs / sort FDEs (which folding it into .rodata would skip),
++   * and provides __EH_FRAME_BEGIN__/__EH_FRAME_END__ for lib_cxx_initialize
++   * to register with the DWARF unwinder (__register_frame).
++   */
++  .eh_frame :
++  {
++    . = ALIGN(4);
++    __EH_FRAME_BEGIN__ = ABSOLUTE(.);
++    KEEP(*(.eh_frame))
++    *(.eh_frame.*)
++    __EH_FRAME_END__ = ABSOLUTE(.);
++  } >UDROM AT>ROM
++
+   .iram0.vectors :
+   {
+     _iram_start = ABSOLUTE(.);
+diff --git a/libs/libc/misc/lib_cxx_initialize.c b/libs/libc/misc/lib_cxx_initialize.c
+index 320550e1d0..cad53a7f1b 100644
+--- a/libs/libc/misc/lib_cxx_initialize.c
++++ b/libs/libc/misc/lib_cxx_initialize.c
+@@ -37,6 +37,19 @@
+ /****************************************************************************
+  * External References
+  ****************************************************************************/
++#if defined(CONFIG_CXX_EXCEPTION) && !defined(__KERNEL__)
++/* Register the .eh_frame unwind tables (bounded by __EH_FRAME_BEGIN__ /
++ * __EH_FRAME_END__, defined in the user-space linker script) with libgcc's
++ * DWARF unwinder.  Without this, _Unwind_Find_FDE() returns NULL for every
++ * frame and exception unwinding crashes.  Normally this registration is
++ * done by crtbegin.o, which NuttX does not link.
++ *
++ * Only for the user image: libc++ (and its exceptions) lives in user space,
++ * and the kernel image has no C++ exception frames.
++ */
++extern void __register_frame(void *begin);
++extern char __EH_FRAME_BEGIN__[];
++#endif
+ 
+ /****************************************************************************
+  * Public Functions
+@@ -62,6 +75,14 @@ void lib_cxx_initialize(void)
+ {
+   initializer_t *initp;
+ 
++  /* Register the unwind tables before any static constructor runs, so
++   * exceptions thrown from ctors can be unwound.
++   */
++
++#if defined(CONFIG_CXX_EXCEPTION) && !defined(__KERNEL__)
++  __register_frame(__EH_FRAME_BEGIN__);
++#endif
++
+   sinfo("_sinit: %p _einit: %p\n", _sinit, _einit);
+ 
+   /* Visit each entry in the initialization table */

@@ -942,7 +942,10 @@ authorized_keys_dir); путь задаётся только через `pw_dir`
   (`HAVE_CXX`, `LIBCXX`, `LIBCXXABI`, `CXX_EXCEPTION`, `CXX_RTTI`,
   `TLS_NELEM=8`, `LIBC_MAX_EXITFUNS=8`). Добавлен в `NUTTX_CONFIG_FRAGMENT`.
 - `patches/nuttx-apps-intercom.patch` — новое приложение `examples/intercom/`
-  (Kconfig/Make.defs/Makefile/intercom_main.cxx).
+  (Kconfig/Make.defs/Makefile/intercom_main.cxx). Корутины используют
+  `try/catch` (исключения работают).
+- `patches/nuttx-xtensa-cxx-exception-ehframe.patch` — починка C++-исключений
+  на Xtensa (см. ниже).
 
 **Грабли (Xtensa + NuttX), всё решено:**
 - **`thread_local` → нативный TLS (THREADPTR) ≠ emutls.** GNU-тулчейн
@@ -958,10 +961,18 @@ authorized_keys_dir); путь задаётся только через `pw_dir`
 - **`CONFIG_SCHED_THREAD_LOCAL` НЕ подходит** (нативный TLS): `user-space.ld`
   (PROTECTED user-образ) не содержит TLS-секций `.tdata/.tbss/_thread_local_start`,
   они есть только в `esp32s3_sections.ld` (FLAT) и `kernel-space.ld` (ядро).
-- **Исключение внутри корутины → крэш xtensa DWARF-анвиндера** (`uw_update_context_1`,
-  `EXCVADDR=-12` — чтение `context->ra == 0` при размотке корутинного фрейма).
-  Решение: корутины используют error-code API asio (`redirect_error` + `use_awaitable`,
-  конструкция acceptor через `open/bind/listen` с `error_code`), а не бросают.
+- **Исключения не работали — `.eh_frame` не регистрировался в анвиндере.**
+  NuttX не линкует `crtbegin.o`/`crtend.o` (которые в штатном GCC вызывают
+  `__register_frame_info_bases`), поэтому `_Unwind_Find_FDE()` возвращал NULL →
+  крэш `uw_update_context_1` (`context->ra == 0`, `EXCVADDR=-12`). Решение
+  (`nuttx-xtensa-cxx-exception-ehframe.patch`): отдельная выходная секция
+  `.eh_frame` (линкер делает CIE-merge/FDE-sort, чего не делает при свёртке в
+  `.rodata`) + символы `__EH_FRAME_BEGIN__`/`__EH_FRAME_END__` в `user-space.ld`
+  + вызов `__register_frame(__EH_FRAME_BEGIN__)` в `lib_cxx_initialize`
+  (под `CONFIG_CXX_EXCEPTION && !__KERNEL__`). Промежуточные грабли: свёртка
+  `.eh_frame` в `.rodata` → крэш `strlen(garbage)` (парсинг augmentation);
+  `KEEP`+символы в `kernel-space.ld` → крэш ядра `nxsem_post_slow` (ядру C++-фреймы
+  не нужны — откачено).
 - **`MAINSRC` C++-расширение — `.cxx`, не `.cpp`** (`CXXEXT ?= .cxx`); `main` в
   builtin обязан быть `extern "C" int main(...)` (иначе манглится в
   `_Z13intercom_mainiPPc` и не резолвится реестром).
