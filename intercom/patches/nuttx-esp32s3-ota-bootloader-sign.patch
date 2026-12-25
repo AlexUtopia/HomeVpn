@@ -1,0 +1,14 @@
+diff --git a/arch/xtensa/src/esp32s3/Bootloader.mk b/arch/xtensa/src/esp32s3/Bootloader.mk
+index ffcb360d34..0dd7c9c358 100644
+--- a/arch/xtensa/src/esp32s3/Bootloader.mk
++++ b/arch/xtensa/src/esp32s3/Bootloader.mk
+@@ -101,6 +101,9 @@ ifeq ($(CONFIG_ESP32S3_APP_FORMAT_MCUBOOT),y)
+ 		$(if $(CONFIG_ESPRESSIF_SECURE_FLASH_UART_BOOTLOADER_ALLOW_DEC),$(call cfg_en,CONFIG_SECURE_FLASH_UART_BOOTLOADER_ALLOW_DEC)) \
+ 		$(if $(CONFIG_ESPRESSIF_SECURE_FLASH_UART_BOOTLOADER_ALLOW_CACHE),$(call cfg_en,CONFIG_SECURE_FLASH_UART_BOOTLOADER_ALLOW_CACHE)) \
+ 		$(if $(CONFIG_ESPRESSIF_EFUSE_VIRTUAL),$(call cfg_en,CONFIG_EFUSE_VIRTUAL)) \
++		$(if $(MCUBOOT_SIGN_KEY),$(call cfg_en,CONFIG_ESP_SIGN_EC256)) \
++		$(if $(MCUBOOT_SIGN_KEY),$(call cfg_en,CONFIG_ESP_USE_TINYCRYPT)) \
++		$(if $(MCUBOOT_SIGN_KEY),$(call cfg_val,CONFIG_ESP_SIGN_KEY_FILE,$(MCUBOOT_SIGN_KEY))) \
+ 	} >> $(BOOTLOADER_CONFIG)
+ ifeq ($(CONFIG_ESPRESSIF_EFUSE_VIRTUAL_KEEP_IN_FLASH),y)
+ 	$(Q) { \

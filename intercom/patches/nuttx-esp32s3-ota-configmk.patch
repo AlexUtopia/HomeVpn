@@ -1,0 +1,127 @@
+diff --git a/tools/esp32s3/Config.mk b/tools/esp32s3/Config.mk
+index cf4808d34c..7625ce2856 100644
+--- a/tools/esp32s3/Config.mk
++++ b/tools/esp32s3/Config.mk
+@@ -121,6 +121,7 @@ else ifeq ($(CONFIG_ESP32S3_APP_FORMAT_MCUBOOT),y)
+ 	endif
+ 
+ 	IMGTOOL_SIGN_ARGS  := --pad $(VERIFIED) $(IMGTOOL_ALIGN_ARGS) -v 0 -s auto \
++		$(if $(MCUBOOT_SIGN_KEY),-k $(MCUBOOT_SIGN_KEY)) \
+ 		-H $(CONFIG_ESP32S3_APP_MCUBOOT_HEADER_SIZE) --pad-header \
+ 		-S $(CONFIG_ESP32S3_OTA_SLOT_SIZE)
+ else
+@@ -135,6 +136,10 @@ endif
+ ESPTOOL_BINS += $(FLASH_APP) $(ENC_APP)
+ 
+ ifeq ($(CONFIG_BUILD_PROTECTED),y)
++ifneq ($(CONFIG_ESP32S3_APP_FORMAT_MCUBOOT),y)
++	# With MCUboot the userspace image is concatenated into the single signed
++	# image (see MKIMAGE), so it is not flashed separately.
++
+ 	# Check the operating system
+ 
+ 	ifeq ($(shell uname -s), Darwin)
+@@ -145,6 +150,7 @@ ifeq ($(CONFIG_BUILD_PROTECTED),y)
+ 		ESPTOOL_BINS += $(shell printf "%#x\n" $$(( $(CONFIG_ESP32S3_KERNEL_OFFSET) + $(CONFIG_ESP32S3_KERNEL_IMAGE_SIZE) ))) nuttx_user.bin
+ 	endif
+ endif
++endif
+ 
+ # Commands for colored and formatted output
+ 
+@@ -254,6 +260,15 @@ define MKIMAGE
+ 	$(Q) echo "Generated: nuttx.bin (ESP32-S3 compatible)"
+ endef
+ else ifeq ($(CONFIG_ESP32S3_APP_FORMAT_MCUBOOT),y)
++ifeq ($(CONFIG_BUILD_PROTECTED),y)
++  # Protected build: concatenate the kernel and userspace Intel HEX images
++  # into a single MCUboot-bootable image, then sign the combined image.
++  MCUBOOT_IMG_HEX = nuttx+user.hex
++  MCUBOOT_COMBINE = python3 tools/esp32s3/combine_mcuboot_image.py nuttx.hex nuttx_user.hex $(CONFIG_ESP32S3_KERNEL_IMAGE_SIZE) $(MCUBOOT_IMG_HEX)
++else
++  MCUBOOT_IMG_HEX = nuttx.hex
++  MCUBOOT_COMBINE =
++endif
+ define MKIMAGE
+ 	$(Q) echo "MKIMAGE: ESP32-S3 binary"
+ 	$(Q) if ! imgtool version 1>/dev/null 2>&1; then \
+@@ -263,7 +278,8 @@ define MKIMAGE
+ 		echo "Run make again to create the nuttx.bin image."; \
+ 		exit 1; \
+ 	fi
+-	imgtool sign $(IMGTOOL_SIGN_ARGS) nuttx.hex nuttx.bin
++	$(MCUBOOT_COMBINE)
++	imgtool sign $(IMGTOOL_SIGN_ARGS) $(MCUBOOT_IMG_HEX) nuttx.bin
+ 	$(Q) echo nuttx.bin >> nuttx.manifest
+ 	$(Q) echo "Generated: nuttx.bin (MCUboot compatible)"
+ endef
+diff --git a/tools/esp32s3/combine_mcuboot_image.py b/tools/esp32s3/combine_mcuboot_image.py
+new file mode 100755
+index 0000000000..1e91294fbe
+--- /dev/null
++++ b/tools/esp32s3/combine_mcuboot_image.py
+@@ -0,0 +1,64 @@
++#!/usr/bin/env python3
++############################################################################
++# tools/esp32s3/combine_mcuboot_image.py
++#
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed to the Apache Software Foundation (ASF) under one or more
++# contributor license agreements.  See the NOTICE file distributed with
++# this work for additional information regarding copyright ownership.  The
++# ASF licenses this file to you under the Apache License, Version 2.0 (the
++# "License"); you may not use this file except in compliance with the
++# License.  You may obtain a copy of the License at
++#
++#   http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
++# License for the specific language governing permissions and limitations
++# under the License.
++#
++############################################################################
++
++"""
++Combine the kernel and userspace Intel HEX images of a PROTECTED build into a
++single MCUboot-bootable image.
++
++MCUboot boots the kernel from the primary OTA slot.  The userspace image is
++concatenated right after the kernel (padded to CONFIG_ESP32S3_KERNEL_IMAGE_SIZE)
++inside the same signed image, and the kernel loads it from
++CONFIG_ESP32S3_OTA_PRIMARY_SLOT_OFFSET + CONFIG_ESP32S3_KERNEL_IMAGE_SIZE.
++
++Usage:
++    combine_mcuboot_image.py <kernel.hex> <user.hex> <user_offset> <out.hex>
++"""
++
++import sys
++from intelhex import IntelHex
++
++
++def main():
++    if len(sys.argv) != 5:
++        print(__doc__)
++        sys.exit(1)
++
++    kernel_hex = sys.argv[1]
++    user_hex = sys.argv[2]
++    user_offset = int(sys.argv[3], 0)
++    out_hex = sys.argv[4]
++
++    merged = IntelHex(kernel_hex)
++    user = IntelHex(user_hex)
++
++    # Shift the userspace image content up by user_offset and merge it in.
++    for addr in user.addresses():
++        merged[addr + user_offset] = user[addr]
++
++    merged.write_hex_file(out_hex)
++    print("Combined %s + %s (offset 0x%x) -> %s" %
++          (kernel_hex, user_hex, user_offset, out_hex))
++
++
++if __name__ == "__main__":
++    main()

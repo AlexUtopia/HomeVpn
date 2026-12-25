@@ -173,3 +173,47 @@ Boost 1.93 **header-only** (asio + system не имеют compiled-источн�
 NULL → крэш `uw_update_context_1` (`context->ra == 0`). Ядру C++-фреймы не нужны,
 поэтому регистрация только user-only, а `kernel-space.ld`/`esp32s3_sections.ld` не
 трогаем (добавление `KEEP` туда ломало загрузку ядра).
+
+---
+
+## Патчи OTA через MCUboot (PROTECTED, вариант B — склеенный образ)
+
+Патчи переводят PROTECTED-сборку с Simple Boot на **MCUboot** с подписью
+**ECDSA P-256**. Апстрим не поддерживает PROTECTED+MCUboot, поэтому
+линкер-скрипты PROTECTED-ядра повторяют раскладку FLAT-сборки MCUboot.
+Подробности — `STATUS.md` §17.
+
+### `nuttx-esp32s3-ota-userspace-offset.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `arch/xtensa/src/esp32s3/esp32s3_userspace.c` | `USER_IMAGE_OFFSET` при MCUboot = `OTA_PRIMARY_SLOT_OFFSET + KERNEL_IMAGE_SIZE` (userspace лежит в primary-слоте после ядра, а не по фиксированному `KERNEL_OFFSET`). |
+
+### `nuttx-esp32s3-ota-bootloader-sign.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `arch/xtensa/src/esp32s3/Bootloader.mk` | При заданном `MCUBOOT_SIGN_KEY` добавить в `bootloader.conf`: `CONFIG_ESP_SIGN_EC256`, `CONFIG_ESP_USE_TINYCRYPT`, `CONFIG_ESP_SIGN_KEY_FILE=$(MCUBOOT_SIGN_KEY)` — MCUboot вшивает публичный ключ и проверяет подпись. |
+
+### `nuttx-esp32s3-ota-linker.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `boards/.../common/scripts/protected_memory.ld` | Регионы `kernel_metadata` (0x20, 0x60) + `KERNEL_ROM` (0x80); `KIROM`→`0x42000000`, `KDROM`→`0x3c000080` (под `APP_FORMAT_MCUBOOT`), чтобы `VMA % 64K == LMA % 64K`. |
+| `boards/.../common/scripts/kernel-space.ld` | Секция `.metadata` (magic `0xace637d3` + entry + IRAM/DRAM/IROM/DROM), `AT>KERNEL_ROM` у загружаемых секций, `ALIGN(0x10000)` у `.flash.text`/`.flash.rodata`, символы `_image_irom_*`/`_image_drom_*` (под MCUboot). |
+
+### `nuttx-esp32s3-ota-configmk.patch` (применять к `apache/nuttx`)
+| Файл | Что делает |
+|---|---|
+| `tools/esp32s3/Config.mk` | Для PROTECTED+MCUboot: `MKIMAGE` склеивает `nuttx.hex` + `nuttx_user.hex` (со сдвигом на `KERNEL_IMAGE_SIZE`) и подписывает `imgtool sign -k $(MCUBOOT_SIGN_KEY)`; user-образ не прошивается отдельно. |
+| `tools/esp32s3/combine_mcuboot_image.py` | (новый) Склейка двух Intel HEX (kernel + user со сдвигом) через `intelhex`. |
+
+## Порядок применения (OTA)
+
+```bash
+cd nuttx && git apply \
+  intercom/patches/nuttx-esp32s3-ota-userspace-offset.patch \
+  intercom/patches/nuttx-esp32s3-ota-bootloader-sign.patch \
+  intercom/patches/nuttx-esp32s3-ota-linker.patch \
+  intercom/patches/nuttx-esp32s3-ota-configmk.patch
+```
+
+Затем `build-nuttx-esp32s3.sh phase6-ota-build` (нужен `MCUBOOT_SIGN_KEY` —
+приватный ключ ECDSA P-256 вне репозитория).

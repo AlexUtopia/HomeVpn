@@ -525,8 +525,8 @@ PSRAM-кучи (`esp32s3_kernel_psram.c`) остаётся dormant (no-op при
 - **Приложение `intercom`** (boost::asio, C++20) — исходник и CMake готовы,
   кросс-сборка boost 1.93.0 не начата.
 - **libc++/exceptions/RTTI** — не включались (отложены до сборки приложения).
-- **Разметка flash MCUboot/OTA** — согласована, но не реализована (пока
-  Simple Boot).
+- **Разметка flash MCUboot/OTA** — ✅ реализована (вариант B — склеенный
+  образ, ECDSA P-256). См. §17.
 
 ## 8. Деливераблы в репозитории (`intercom/`)
 
@@ -1027,3 +1027,68 @@ iptables -t filter -A INPUT -p icmp -j ACCEPT
 **Замечание:** фильтр stateless — «established»-трекинга нет; для сервера это
 ок (входящие по `--dport`, ответы идут через OUTPUT ACCEPT). DHCP-продление
 аренды работает (UDP 68 открыт).
+
+## 17. OTA через MCUboot (вариант B — склеенный образ) (2026-12-25)
+
+**Результат:** PROTECTED-сборка переведена с Simple Boot на **MCUboot**;
+ядро (`nuttx.bin`) и userspace (`nuttx_user.bin`) склеиваются в **один**
+подписанный образ и кладутся в primary-слот. Подпись — **ECDSA P-256**,
+приватный ключ **вне репозитория** (`MCUBOOT_SIGN_KEY`).
+
+**Flash-раскладка (32 МБ):**
+```
+0x0        — MCUboot bootloader (mcuboot-esp32s3.bin, ~32 КБ)
+0x10000    — vefuse.bin (виртуальный e-fuse, пустышка)
+0x20000    — primary slot (6 МБ): [imgtool-заголовок][ядро][padding][user]
+0x620000   — secondary slot (6 МБ)
+0xC20000   — scratch (256 КБ)
+```
+Образ в primary-слоте: imgtool-заголовок (0x20) + MCUboot `.metadata`
+(`esp_image_load_header`, 0x60) + IRAM/DRAM (загрузка) + IROM/DROM (XIP);
+далее — padding `0xFF` до `KERNEL_IMAGE_SIZE` (1 МБ), затем userspace-образ
+(его `.metadata` — `user_image_load_header_s`). Итого ~1.4 МБ < 6 МБ.
+
+**Почему это был нестандартный путь.** Апстрим не поддерживает
+PROTECTED+MCUboot (`ESP32S3_APP_FORMAT_LEGACY: default y if BUILD_PROTECTED`);
+MCUboot/OTA документирован только для FLAT. Поэтому потребовалась «хирургия»
+линкер-скриптов PROTECTED-ядра, повторяющая раскладку FLAT-сборки:
+- `protected_memory.ld` — регионы `kernel_metadata`/`KERNEL_ROM` + сдвиг
+  `KIROM`→`0x42000000`, `KDROM`→`0x3c000080` (чтобы `VMA%64K == LMA%64K`).
+- `kernel-space.ld` — секция `.metadata` (magic `0xace637d3` + entry + дескрипторы
+  IRAM/DRAM/IROM/DROM), `AT>KERNEL_ROM` у загружаемых секций, `ALIGN(0x10000)` у
+  `.flash.text`/`.flash.rodata`, символы `_image_irom_*`/`_image_drom_*`.
+
+**Сборка (скрипт `build-nuttx-esp32s3.sh phase6-ota-build`):**
+`make context` → esp-hal-3rdparty-патчи → `make bootloader` (вшивает публичный
+ключ) → `make` (MKIMAGE склеивает `nuttx.hex` + `nuttx_user.hex` со сдвигом на
+`KERNEL_IMAGE_SIZE` через `tools/esp32s3/combine_mcuboot_image.py`, затем
+`imgtool sign -k $MCUBOOT_SIGN_KEY`).
+
+**Прошивка:** `make flash ESPTOOL_BINDIR=./` → `0x0 mcuboot-esp32s3.bin`,
+`0x10000 vefuse.bin`, `0x20000 nuttx.bin` (склеенный подписанный образ).
+
+**Файлы:**
+- `configs/esp32s3-ota.frag` — `APP_FORMAT_MCUBOOT=y` + слоты 6 МБ.
+- `patches/nuttx-esp32s3-ota-userspace-offset.patch` — `USER_IMAGE_OFFSET =
+  primary + KERNEL_IMAGE_SIZE` (`esp32s3_userspace.c`).
+- `patches/nuttx-esp32s3-ota-bootloader-sign.patch` — `ESP_SIGN_EC256` +
+  `ESP_USE_TINYCRYPT` + `ESP_SIGN_KEY_FILE` в `Bootloader.mk`.
+- `patches/nuttx-esp32s3-ota-linker.patch` — `kernel-space.ld` +
+  `protected_memory.ld`.
+- `patches/nuttx-esp32s3-ota-configmk.patch` — `Config.mk` (склейка + `-k`) +
+  новый `tools/esp32s3/combine_mcuboot_image.py`.
+
+**Проверено (сборочно):** `imgtool verify -k <ключ> nuttx.bin` →
+«Image was correctly validated» (версия 0.0.0+0, digest совпадает). Загрузка
+на железе и OTA-обновление (переключение primary/secondary) — **следующий
+шаг**, см. апстрим-док `Documentation/platforms/xtensa/esp32s3/index.rst`
+(«MCUBoot and OTA Update»).
+
+**Замечания:**
+- Ключ подписи — `/opt/src/ota-keys/mcuboot-ecdsa.pem` (СЕКРЕТ, вне git;
+  `.gitignore` игнорирует `*.pem`/`*.key`/`ota-keys/`/`nuttx+user.bin`).
+- `KERNEL_IMAGE_SIZE=0x100000` (1 МБ): ядро сейчас ~819 КБ, user-образ лежит
+  по смещению 1 МБ. При росте ядра > 1 МБ — поднять `KERNEL_IMAGE_SIZE`.
+- MCUboot загружает только IRAM/DRAM и прыгает на entry (`__start`); IROM/DROM
+  XIP-мапит сам `__start()` через `_image_*`; userspace загружает ядро через
+  `esp32s3_userspace.c` по `USER_IMAGE_OFFSET`.

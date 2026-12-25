@@ -25,6 +25,10 @@ export NUTTX_BOARD_CONFIG="esp32s3-devkit:ksta_softap"
 # (esp32s3-n32r8v.frag) применяется nuttx_configure_protected автоматически.
 export NUTTX_CONFIG_FRAGMENT="${INTERCOM_ROOT}/configs/esp32s3-storage.frag ${INTERCOM_ROOT}/configs/esp32s3-wifi.frag ${INTERCOM_ROOT}/configs/esp32s3-dropbear.frag ${INTERCOM_ROOT}/configs/esp32s3-cxx.frag ${INTERCOM_ROOT}/configs/esp32s3-firewall.frag"
 
+# Приватный ключ подписи ECDSA P-256 для MCUboot (СЕКРЕТ, вне репозитория).
+# Переопределяется через переменную окружения MCUBOOT_SIGN_KEY.
+export MCUBOOT_SIGN_KEY="${MCUBOOT_SIGN_KEY:-/opt/src/ota-keys/mcuboot-ecdsa.pem}"
+
 export BOOST_SRC_PATH="/home/utopia/boost/src"
 export BOOST_BUILD_PATH="/home/utopia/boost/install"
 export BOOST_VERSION="1.93.0"
@@ -70,6 +74,23 @@ function phase4_build_app() {
     return 0
 }
 
+# @description Фаза 6: сборка OTA-образа (MCUboot + склеенный kernel+user)
+# Поверх базовой PROTECTED-конфигурации применяется esp32s3-ota.frag
+# (MCUboot + слоты 6 МБ), затем bootloader + подписанный склеенный образ.
+function phase6_build_ota() {
+    export NUTTX_CONFIG_FRAGMENT="${NUTTX_CONFIG_FRAGMENT} ${INTERCOM_ROOT}/configs/esp32s3-ota.frag"
+    nuttx_configure_protected || return $?
+    nuttx_build_ota || return $?
+    return 0
+}
+
+# @description Фаза 6: прошивка OTA-образа и проверка NSH
+function phase6_flash_ota() {
+    nuttx_flash || return $?
+    nuttx_serial_check || return $?
+    return 0
+}
+
 
 # @description Точка входа
 function main() {
@@ -80,13 +101,15 @@ function main() {
         phase1-build)    phase1_build_kernel ;;
         phase1-flash)    phase1_flash_and_check ;;
         phase4-app)      phase4_build_app ;;
+        phase6-ota-build) phase6_build_ota ;;
+        phase6-ota-flash) phase6_flash_ota ;;
         all)
             phase0_setup &&
             phase1_build_kernel &&
             phase1_flash_and_check
             ;;
         *)
-            echo "Usage: ${0} [phase0|phase1-build|phase1-flash|phase4-app|all]"
+            echo "Usage: ${0} [phase0|phase1-build|phase1-flash|phase4-app|phase6-ota-build|phase6-ota-flash|all]"
             return 1
             ;;
     esac

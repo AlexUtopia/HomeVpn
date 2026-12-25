@@ -279,6 +279,58 @@ function nuttx_build_protected() {
     return ${COMMAND_CHAIN_RESULT}
 }
 
+# @description Собрать MCUboot bootloader (требует MCUBOOT_SIGN_KEY)
+# Генерирует mcuboot-esp32s3.bin с вшитым публичным ключом ECDSA P-256.
+# Ключ (приватный, СЕКРЕТ) задаётся переменной окружения MCUBOOT_SIGN_KEY —
+# путь вне репозитория (см. .gitignore: *.pem/*.key/ota-keys/).
+# @exitcode 0 успешно
+function nuttx_build_bootloader() {
+    nuttx_export_path || return $?
+
+    if [[ -z "${MCUBOOT_SIGN_KEY:-}" || ! -f "${MCUBOOT_SIGN_KEY}" ]]; then
+        echo "ERROR: MCUBOOT_SIGN_KEY не задан или файл не найден: ${MCUBOOT_SIGN_KEY:-<не задан>}" >&2
+        return 1
+    fi
+
+    pushd "${NUTTX_SRC_PATH}" || return $?
+    make bootloader || return $?
+    local COMMAND_CHAIN_RESULT=$?
+    popd
+    return ${COMMAND_CHAIN_RESULT}
+}
+
+# @description Собрать OTA-образ (вариант B): MCUboot bootloader + склеенный
+# подписанный образ (kernel + user в одном nuttx.bin). Требует MCUBOOT_SIGN_KEY.
+# Шаги: make context -> esp-hal-3rdparty патчи -> make bootloader -> make
+# (MKIMAGE склеивает nuttx.hex + nuttx_user.hex и подписывает ECDSA P-256).
+# @exitcode 0 успешно
+function nuttx_build_ota() {
+    nuttx_export_path || return $?
+
+    if [[ -z "${MCUBOOT_SIGN_KEY:-}" || ! -f "${MCUBOOT_SIGN_KEY}" ]]; then
+        echo "ERROR: MCUBOOT_SIGN_KEY не задан или файл не найден: ${MCUBOOT_SIGN_KEY:-<не задан>}" >&2
+        return 1
+    fi
+
+    pushd "${NUTTX_SRC_PATH}" || return $?
+
+    # Этап 1: подготовить esp-hal-3rdparty (git checkout + mbedtls-патчи).
+    make context || return $?
+
+    # Этап 2: применить наши esp-hal-3rdparty патчи (теряются при make context).
+    nuttx_apply_esp_hal_patches || return $?
+
+    # Этап 3: MCUboot bootloader (вшивает публичный ключ ECDSA P-256).
+    make bootloader || return $?
+
+    # Этап 4: полная сборка (kernel + user склеиваются и подписываются в MKIMAGE).
+    make -j"$(nproc --all)" || return $?
+
+    local COMMAND_CHAIN_RESULT=$?
+    popd
+    return ${COMMAND_CHAIN_RESULT}
+}
+
 # @description Прошить плату
 # @arg $1 string Порт (по умолчанию NUTTX_SERIAL_PORT)
 # @exitcode 0 успешно

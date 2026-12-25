@@ -1,0 +1,231 @@
+diff --git a/boards/xtensa/esp32s3/common/scripts/kernel-space.ld b/boards/xtensa/esp32s3/common/scripts/kernel-space.ld
+index 1e33d5df35..764078bc3e 100644
+--- a/boards/xtensa/esp32s3/common/scripts/kernel-space.ld
++++ b/boards/xtensa/esp32s3/common/scripts/kernel-space.ld
+@@ -54,6 +54,76 @@ ENTRY(_stext)
+ 
+ SECTIONS
+ {
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++  /* MCUboot load header (esp_image_load_header).  MCUboot boots the kernel
++   * from this header: it loads IRAM/DRAM and jumps to the entry point, while
++   * __start() XIP-maps the IROM/DROM regions.
++   */
++
++  .metadata :
++  {
++    /* Magic for load header */
++
++    LONG(0xace637d3)
++
++    /* Application entry point address */
++
++    KEEP(*(.entry_addr))
++
++    /* IRAM metadata:
++     * - Destination address (VMA) for IRAM region
++     * - Flash offset (LMA) for start of IRAM region
++     * - Size of IRAM region
++     */
++
++    LONG(ADDR(.iram0.vectors))
++    LONG(LOADADDR(.iram0.vectors))
++    LONG(LOADADDR(.iram0.text) + SIZEOF(.iram0.text) - LOADADDR(.iram0.vectors))
++
++    /* DRAM metadata:
++     * - Destination address (VMA) for DRAM region
++     * - Flash offset (LMA) for start of DRAM region
++     * - Size of DRAM region
++     */
++
++    LONG(ADDR(.dram0.data))
++    LONG(LOADADDR(.dram0.data))
++    LONG(SIZEOF(.dram0.data))
++
++    /* RTC_IRAM / RTC_DRAM metadata: the protected kernel does not place any
++     * code or data in the RTC memories, so these regions are empty.
++     */
++
++    LONG(0)
++    LONG(0)
++    LONG(0)
++
++    LONG(0)
++    LONG(0)
++    LONG(0)
++
++    /* IROM metadata:
++     * - Mapped address (VMA) for IROM region
++     * - Flash offset (LMA) for start of IROM region
++     * - Size of IROM region
++     */
++
++    LONG(ADDR(.flash.text))
++    LONG(LOADADDR(.flash.text))
++    LONG(SIZEOF(.flash.text))
++
++    /* DROM metadata:
++     * - Mapped address (VMA) for DROM region
++     * - Flash offset (LMA) for start of DROM region
++     * - Size of DROM region
++     */
++
++    LONG(ADDR(.flash.rodata))
++    LONG(LOADADDR(.flash.rodata))
++    LONG(LOADADDR(.flash.rodata) + SIZEOF(.flash.rodata) - LOADADDR(.flash.rodata))
++  } >kernel_metadata
++#endif /* CONFIG_ESP32S3_APP_FORMAT_MCUBOOT */
++
+   /* Send .iram0 code to iram */
+ 
+   .iram0.vectors :
+@@ -99,6 +169,9 @@ SECTIONS
+ 
+     _init_end = ABSOLUTE(.);
+   } >KIRAM
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++    AT>KERNEL_ROM
++#endif
+ 
+   .iram0.text :
+   {
+@@ -258,6 +331,9 @@ SECTIONS
+ 
+     _iram_end = ABSOLUTE(.);
+   } >KIRAM
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++    AT>KERNEL_ROM
++#endif
+ 
+   /* Shared RAM */
+ 
+@@ -424,8 +500,17 @@ SECTIONS
+ 
+     _sheap = ABSOLUTE(.);
+   } >KDRAM
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++    AT>KERNEL_ROM
++#endif
+ 
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++  /* Force 64KB alignment so VMA % 64KB == LMA % 64KB (external flash MMU). */
++
++  .flash.text : ALIGN(0x10000)
++#else
+   .flash.text :
++#endif
+   {
+     _stext = .;
+     _instruction_reserved_start = ABSOLUTE(.);
+@@ -447,6 +532,9 @@ SECTIONS
+     _instruction_reserved_end = ABSOLUTE(.);
+     _etext = .;
+   } >KIROM
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++    AT>KERNEL_ROM
++#endif
+ 
+   .flash_rodata_dummy (NOLOAD) :
+   {
+@@ -470,7 +558,13 @@ SECTIONS
+     _rodata_reserved_start = .;
+   } >KDROM
+ 
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++  /* Force 64KB alignment so VMA % 64KB == LMA % 64KB (external flash MMU). */
++
++  .flash.rodata : ALIGN(0x10000)
++#else
+   .flash.rodata : ALIGN(0x10)
++#endif
+   {
+     _rodata_reserved_start = ABSOLUTE(.);
+     _srodata = ABSOLUTE(.);
+@@ -547,10 +641,14 @@ SECTIONS
+ 
+     . = ALIGN(4);
+   } >KDROM
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++    AT>KERNEL_ROM
++#endif
+ 
+-#ifdef CONFIG_ESPRESSIF_SIMPLE_BOOT
+-  /* Simple boot has no second-stage bootloader:  __start() maps the flash
+-   * itself, from these, and bootloader_init() clears the BSS.
++#if defined(CONFIG_ESPRESSIF_SIMPLE_BOOT) || defined(CONFIG_ESP32S3_APP_FORMAT_MCUBOOT)
++  /* __start() maps the flash itself from these symbols.  Simple Boot has no
++   * second-stage bootloader, and MCUboot maps only the IRAM/DRAM segments,
++   * leaving the IROM/DROM XIP mapping to __start().
+    */
+ 
+   _image_irom_vma = ADDR(.flash.text);
+@@ -562,6 +660,12 @@ SECTIONS
+   _image_drom_lma = LOADADDR(.flash.rodata);
+   _image_drom_size = LOADADDR(.flash.rodata) + SIZEOF(.flash.rodata) -
+                      _image_drom_lma;
++#endif
++
++#ifdef CONFIG_ESPRESSIF_SIMPLE_BOOT
++  /* Simple boot has no second-stage bootloader: bootloader_init() clears the
++   * BSS.
++   */
+ 
+   _bss_start = _sbss;
+   _bss_end = _ebss;
+diff --git a/boards/xtensa/esp32s3/common/scripts/protected_memory.ld b/boards/xtensa/esp32s3/common/scripts/protected_memory.ld
+index be567724ea..e883311516 100644
+--- a/boards/xtensa/esp32s3/common/scripts/protected_memory.ld
++++ b/boards/xtensa/esp32s3/common/scripts/protected_memory.ld
+@@ -81,6 +81,19 @@ MEMORY
+   ROM (RX) :        org = ORIGIN(metadata) + LENGTH(metadata),
+                     len = FLASH_SIZE - ORIGIN(ROM)
+ 
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++  /* With MCUboot the kernel is the application image: imgtool prepends the
++   * MCUboot image header (CONFIG_ESP32S3_APP_MCUBOOT_HEADER_SIZE) and the
++   * esp_image_load_header metadata (.metadata) right after it.  The kernel
++   * load/XIP content then starts at KERNEL_ROM.
++   */
++
++  kernel_metadata (RX) : org = CONFIG_ESP32S3_APP_MCUBOOT_HEADER_SIZE,
++                         len = 0x60
++  KERNEL_ROM (RX) :     org = ORIGIN(kernel_metadata) + LENGTH(kernel_metadata),
++                         len = CONFIG_ESP32S3_KERNEL_IMAGE_SIZE - ORIGIN(KERNEL_ROM)
++#endif
++
+   /* Instruction RAM */
+ 
+   UIRAM (RWX) :     org = SRAM_IRAM_ORG, len = 16K
+@@ -96,7 +109,16 @@ MEMORY
+    * constraint that (paddr % 64KB == vaddr % 64KB).
+    */
+ 
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++  /* With MCUboot the kernel .flash.text is placed at the base of the IROM
++   * window (0x42000000) so VMA % 64KB == LMA % 64KB, as required by the
++   * external flash MMU.
++   */
++
++  KIROM (RX) :      org = 0x42000000, len = CONFIG_ESP32S3_KERNEL_IMAGE_SIZE
++#else
+   KIROM (RX) :      org = 0x42000020, len = CONFIG_ESP32S3_KERNEL_IMAGE_SIZE - 0x20
++#endif
+   UIROM (RX) :      org = ORIGIN(KIROM) + LENGTH(KIROM), len = FLASH_SIZE - LENGTH(KIROM)
+ 
+   /* Shared data RAM, excluding memory reserved for ROM bss/data/stack. */
+@@ -115,7 +137,15 @@ MEMORY
+    * SRAM contents when loading the User application image.
+    */
+ 
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++  /* Mirror the MCUboot image layout: the DROM window origin is offset by
++   * the kernel ROM origin so VMA % 64KB == LMA % 64KB for .flash.rodata.
++   */
++
++  KDROM (R)  :      org = 0x3c000000 + ORIGIN(KERNEL_ROM), len = CONFIG_ESP32S3_KERNEL_IMAGE_SIZE - ORIGIN(KERNEL_ROM)
++#else
+   KDROM (R)  :      org = 0x3c000020, len = CONFIG_ESP32S3_KERNEL_IMAGE_SIZE - 0x20
++#endif
+   UDROM (R)  :      org = ORIGIN(KDROM) + LENGTH(KDROM) + ORIGIN(ROM), len = FLASH_SIZE - LENGTH(KDROM) - ORIGIN(ROM)
+ 
+   /* RTC fast memory (executable). Persists over deep sleep. */

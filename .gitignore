@@ -11,3 +11,12 @@ __pycache__/
 logs/
 
 vm/
+
+# Ключи подписи MCUboot — СЕКРЕТ, никогда не коммитить
+*.pem
+*.key
+ota-keys/
+
+# Артефакты сборки OTA
+nuttx+user.bin
+*.raw.bin
