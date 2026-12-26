@@ -55,8 +55,11 @@ Boost::asio — POSIX-режим (pthread + BSD-sockets); корутины — �
 - 6.2 SSH-вход с хоста.
 6. Структура новых файлов (всё в intercom/)
 intercom/
-├── CMakeLists.txt                     # приложение (echo, C++20 boost::asio)
-├── src/main.cpp
+├── src/                                # приложение (echo, C++20 boost::asio); симлинк в nuttx-apps
+│   ├── intercom_main.cxx
+│   ├── Kconfig
+│   ├── Make.defs
+│   └── Makefile
 ├── scripts/build-nuttx-esp32s3.sh     # главный оркестратор
 └── lib/bash/packages/
     ├── nuttx.include.sh               # nuttx_build_setup_dependencies / configure / build / flash / checks

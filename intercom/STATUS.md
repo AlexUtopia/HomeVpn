@@ -533,8 +533,12 @@ PSRAM-кучи (`esp32s3_kernel_psram.c`) остаётся dormant (no-op при
 ```
 intercom/
 ├── STATUS.md                              ← этот файл
-├── CMakeLists.txt                         # сборка приложения (CMake)
-├── src/main.cpp                           # TCP-echo: C++20 + boost::asio + корутины
+├── src/                                   # приложение intercom (NuttX-apps, симлинк в nuttx-apps)
+│   ├── intercom_main.cxx                  # TCP-echo: C++20 + boost::asio + корутины
+│   ├── Kconfig                            # EXAMPLES_INTERCOM
+│   ├── Make.defs                          # регистрация в CONFIGURED_APPS
+│   ├── Makefile                           # MAINSRC + boost include + флаги asio
+│   └── .gitignore                         # build-артефакты (пишутся через симлинк)
 ├── configs/esp32s3-kernel-wifi.frag       # фрагмент .config (KERNEL: сеть + Wi-Fi + PSRAM)
 ├── configs/esp32s3-n32r8v.frag            # фрагмент .config (плата N32R8V: flash/PSRAM octal + Simple Boot)
 ├── patches/
@@ -941,9 +945,10 @@ authorized_keys_dir); путь задаётся только через `pw_dir`
 - `configs/esp32s3-cxx.frag` — C++-рантайм + `EXAMPLES_INTERCOM=y`
   (`HAVE_CXX`, `LIBCXX`, `LIBCXXABI`, `CXX_EXCEPTION`, `CXX_RTTI`,
   `TLS_NELEM=8`, `LIBC_MAX_EXITFUNS=8`). Добавлен в `NUTTX_CONFIG_FRAGMENT`.
-- `patches/nuttx-apps-intercom.patch` — новое приложение `examples/intercom/`
-  (Kconfig/Make.defs/Makefile/intercom_main.cxx). Корутины используют
-  `try/catch` (исключения работают).
+- `src/` — приложение `intercom` (Kconfig/Make.defs/Makefile/intercom_main.cxx),
+  в `nuttx-apps` кладётся **симлинк** `examples/intercom -> src`
+  (`nuttx_link_intercom_app`), не патч. Корутины используют `try/catch`
+  (исключения работают). Boost-путь — переменная `NUTTX_BOOST_INCDIR`.
 - `patches/nuttx-xtensa-cxx-exception-ehframe.patch` — починка C++-исключений
   на Xtensa (см. ниже).
 

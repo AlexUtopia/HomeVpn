@@ -36,6 +36,36 @@ function nuttx_export_path() {
     return 0
 }
 
+# @description Создать симлинк приложения intercom в nuttx-apps (идемпотентно)
+# Исходники приложения живут в ${INTERCOM_ROOT}/src (не патч), а в nuttx-apps
+# кладётся симлинк examples/intercom -> ${INTERCOM_ROOT}/src. Вызывается до
+# configure.sh (Kconfig приложения должен быть виден при конфигурации).
+# @exitcode 0 успешно
+function nuttx_link_intercom_app() {
+    local APP_SRC="${INTERCOM_ROOT}/src"
+    local APP_LINK="${NUTTX_APPS_PATH}/examples/intercom"
+
+    if [[ ! -d "${APP_SRC}" ]]; then
+        echo "WARN: intercom app source not found: ${APP_SRC}" >&2
+        return 0
+    fi
+
+    if [[ -L "${APP_LINK}" ]]; then
+        # Уже симлинк — проверить, куда указывает.
+        if [[ "$(readlink "${APP_LINK}")" == "${APP_SRC}" ]]; then
+            return 0
+        fi
+        rm -f "${APP_LINK}"
+    elif [[ -e "${APP_LINK}" ]]; then
+        # Реальный каталог/файл (остаток от старого патча) — убрать.
+        rm -rf "${APP_LINK}"
+    fi
+
+    ln -s "${APP_SRC}" "${APP_LINK}"
+    echo "Linked ${APP_LINK} -> ${APP_SRC}"
+    return 0
+}
+
 # @description Установить/проверить зависимости сборки NuttX
 # @exitcode 0 успешно
 function nuttx_setup_dependencies() {
@@ -186,6 +216,10 @@ function nuttx_build_kernel() {
 # @exitcode 0 успешно
 function nuttx_configure_protected() {
     nuttx_export_path || return $?
+
+    # Симлинк приложения intercom в nuttx-apps (до configure.sh — иначе его
+    # Kconfig не увидится при конфигурации).
+    nuttx_link_intercom_app || return $?
 
     pushd "${NUTTX_SRC_PATH}" || return $?
 

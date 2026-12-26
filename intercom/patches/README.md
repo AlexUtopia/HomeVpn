@@ -139,16 +139,19 @@ SSH по ed25519-ключу, парольная аутентификация о�
 > ⚠️ Парольная аутентификация отключена на этапе компиляции (без ключа войти
 > нельзя). Ключи первично загружаются по UART-консоли.
 
-### `nuttx-apps-intercom.patch` (применять к `apache/nuttx-apps`)
+### Приложение `intercom` (не патч — симлинк в `nuttx-apps`)
 Приложение `intercom` — builtin TCP echo (C++20 + boost::asio header-only +
-корутины). Порт `:9000`.
+корутины). Порт `:9000`. Исходники живут в `intercom/src/` (Kconfig, Make.defs,
+Makefile, intercom_main.cxx) и не патчатся в `nuttx-apps` — туда кладётся
+**симлинк** `examples/intercom -> intercom/src` (функция
+`nuttx_link_intercom_app` в `nuttx.include.sh` вызывается до `configure.sh`).
 
 | Файл | Что делает |
 |---|---|
-| `examples/intercom/Kconfig` | (новый) `EXAMPLES_INTERCOM` (tristate, `depends on HAVE_CXX && NET`), progname/priority/stacksize. |
-| `examples/intercom/Make.defs` | (новый) регистрация в `CONFIGURED_APPS`. |
-| `examples/intercom/Makefile` | (новый) `MAINSRC=intercom_main.cxx` + boost include + `-fcoroutines` + `-DBOOST_ASIO_HAS_PTHREADS -DBOOST_ASIO_DISABLE_THREAD_KEYWORD_EXTENSION -DBOOST_ASIO_NO_IOSTREAM`. |
-| `examples/intercom/intercom_main.cxx` | (новый) echo-сервер на `asio::awaitable`; корутины используют `try/catch` (исключения работают). |
+| `intercom/src/Kconfig` | `EXAMPLES_INTERCOM` (tristate, `depends on HAVE_CXX && NET`), progname/priority/stacksize. |
+| `intercom/src/Make.defs` | регистрация в `CONFIGURED_APPS`. |
+| `intercom/src/Makefile` | `MAINSRC=intercom_main.cxx` + boost include (`BOOST_INCDIR ?= $(NUTTX_BOOST_INCDIR)`) + `-fcoroutines` + `-DBOOST_ASIO_HAS_PTHREADS -DBOOST_ASIO_DISABLE_THREAD_KEYWORD_EXTENSION -DBOOST_ASIO_NO_IOSTREAM`. |
+| `intercom/src/intercom_main.cxx` | echo-сервер на `asio::awaitable`; корутины используют `try/catch` (исключения работают). |
 
 Конфиг-зависимости — в `configs/esp32s3-cxx.frag` (C++-рантайм + `EXAMPLES_INTERCOM=y`).
 Boost 1.93 **header-only** (asio + system не имеют compiled-источников), поэтому

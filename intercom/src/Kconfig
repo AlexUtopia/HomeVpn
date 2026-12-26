@@ -1,0 +1,32 @@
+config EXAMPLES_INTERCOM
+	tristate "intercom (C++20 + boost::asio TCP echo)"
+	default n
+	depends on HAVE_CXX && NET
+	---help---
+		Enable the intercom TCP echo server example.  Requires a C++
+		toolchain (HAVE_CXX), LLVM libc++ (LIBCXX) and exceptions
+		(CXX_EXCEPTION).  The program uses boost::asio (header-only)
+		with C++20 coroutines and listens on TCP port 9000.
+
+if EXAMPLES_INTERCOM
+
+config EXAMPLES_INTERCOM_PROGNAME
+	string "Program name"
+	default "intercom"
+	---help---
+		The name of the program that will be used when the NSH program
+		is installed.
+
+config EXAMPLES_INTERCOM_PRIORITY
+	int "intercom task priority"
+	default 100
+
+config EXAMPLES_INTERCOM_STACKSIZE
+	int "intercom stack size"
+	default 8192
+	---help---
+		The size of the task stack for the intercom program.  boost::asio
+		io_context and the coroutine machinery need a larger stack than
+		the default.
+
+endif

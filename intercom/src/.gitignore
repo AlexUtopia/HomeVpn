@@ -1,0 +1,8 @@
+# Артефакты сборки NuttX-apps (пишутся в этот каталог через симлинк
+# nuttx-apps/examples/intercom -> intercom/src).
+*.o
+.built
+.depend
+Make.dep
+*.lst
+*.sym

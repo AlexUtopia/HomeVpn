@@ -32,6 +32,8 @@ export MCUBOOT_SIGN_KEY="${MCUBOOT_SIGN_KEY:-/opt/src/ota-keys/mcuboot-ecdsa.pem
 export BOOST_SRC_PATH="/home/utopia/boost/src"
 export BOOST_BUILD_PATH="/home/utopia/boost/install"
 export BOOST_VERSION="1.93.0"
+# Каталог boost-заголовков для приложения intercom (см. intercom/src/Makefile).
+export NUTTX_BOOST_INCDIR="${BOOST_SRC_PATH}"
 
 # Источник функций
 source "${HOME_VPN_PROJECT_ROOT}/lib/bash/os.include.sh"
