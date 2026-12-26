@@ -1264,14 +1264,16 @@ BLE и т.п.), добавлен скрипт `intercom/scripts/check-map-alignm
 секции (окна IROM `0x42000000`/DROM `0x3C000000`). Вызывается из `nuttx_build_ota`/
 `nuttx_build_protected` (функция `nuttx_check_map_alignment`) после `make`.
 
-**Сразу нашёл второй экземпляр того же класса (латентный):** orphan-секции
+**Сразу нашёл второй экземпляр того же класса — исправлен полноценно:** orphan-секции
 `.rtc.data.0` (`VMA 0x3c0c8768` / `LMA 0xd8764`, сдвиг 4 байта) и `.rtc.force_slow.3`
-(выровнена) из `esp_rtc.o`/`sleep_modes.o` не описаны в PROTECTED `kernel-space.ld`
-(в `mcuboot_sections.ld` есть `.rtc.data` → `rtc_data_seg`). PROTECTED намеренно не
-держит RTC-данные (`.metadata` RTC-поля = 0 → MCUboot их не грузит), поэтому секции
-висят orphan'ами в DROM. Плата грузится (RTC-данные в текущем сценарии не читаются),
-но это тот же класс бага — нужен отдельный фикс (либо `DISCARD` RTC-секций, либо
-`.rtc.data` + RTC-сегмент в `.metadata`).
+из `esp_rtc.o`/`sleep_modes.o` не были описаны в PROTECTED `kernel-space.ld`.
+Фикс (в `nuttx-esp32s3-ota-linker.patch`): добавлены `.rtc.text` → `rtc_iram_seg`
+(0x600FE000, RTC fast), `.rtc.bss`/`.rtc.data` (с `.rtc.force_slow.*`/`.rtc.data.*`/
+`.rtc.rodata.*`) → `rtc_slow_seg` (0x50000000, RTC slow) с `AT>KERNEL_ROM`, и заполнены
+поля `LP_RTC_IRAM`/`LP_RTC_DRAM` в `.metadata` (раньше 0). MCUboot теперь валидирует
+`lp_rtc_iram` в RTC fast / `lp_rtc_dram` в RTC slow и грузит сегмент:
+`RTC_RAM segment: paddr=000f8740h, vaddr=50000000h, size=00040h (64) load`. Проверка
+`check-map-alignment.py` после фикса проходит (0 нарушений).
 
 **Замечания:**
 - Ключ подписи — `/opt/src/ota-keys/mcuboot-ecdsa.pem` (СЕКРЕТ, вне git;
