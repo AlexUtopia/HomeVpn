@@ -1,0 +1,16 @@
+diff --git a/boot/espressif/hal/include/mcuboot_config/mcuboot_config.h b/boot/espressif/hal/include/mcuboot_config/mcuboot_config.h
+index d0085dc2..df2985f9 100644
+--- a/boot/espressif/hal/include/mcuboot_config/mcuboot_config.h
++++ b/boot/espressif/hal/include/mcuboot_config/mcuboot_config.h
+@@ -133,7 +133,11 @@
+ 
+ /* Default maximum number of flash sectors per image slot; change
+  * as desirable. */
++#ifdef CONFIG_ESP_MAX_IMG_SECTORS
++#define MCUBOOT_MAX_IMG_SECTORS CONFIG_ESP_MAX_IMG_SECTORS
++#else
+ #define MCUBOOT_MAX_IMG_SECTORS 512
++#endif
+ 
+ /* Default number of separately updateable images; change in case of
+  * multiple images. */

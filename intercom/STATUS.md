@@ -1039,14 +1039,23 @@ iptables -t filter -A INPUT -p icmp -j ACCEPT
 ```
 0x0        — MCUboot bootloader (mcuboot-esp32s3.bin, ~32 КБ)
 0x10000    — vefuse.bin (виртуальный e-fuse, пустышка)
-0x20000    — primary slot (6 МБ): [imgtool-заголовок][ядро][padding][user]
-0x620000   — secondary slot (6 МБ)
-0xC20000   — scratch (256 КБ)
+0x20000    — primary slot (4 МБ): [imgtool-заголовок][ядро][padding][user]
+0x420000   — secondary slot (4 МБ)
+0x820000   — scratch (256 КБ)
+0x860000   — storage MTD /data (1 МБ, LittleFS)
 ```
 Образ в primary-слоте: imgtool-заголовок (0x20) + MCUboot `.metadata`
 (`esp_image_load_header`, 0x60) + IRAM/DRAM (загрузка) + IROM/DROM (XIP);
 далее — padding `0xFF` до `KERNEL_IMAGE_SIZE` (1 МБ), затем userspace-образ
-(его `.metadata` — `user_image_load_header_s`). Итого ~1.4 МБ < 6 МБ.
+(его `.metadata` — `user_image_load_header_s`). Итого ~1.4 МБ < 4 МБ.
+
+**Почему слоты 4 МБ, а не 6:** MCUboot держит карту секторов слота в DRAM
+загрузчика (`boot_sector_buffer`, `dram_seg` всего ~38 КБ). Слот 6 МБ = 1536
+секторов × 8 байт × 3 массива = 36 КБ — не влезает (link: «dram_seg overflowed»),
+а при урезанном `MCUBOOT_MAX_IMG_SECTORS=512` — StoreProhibited в
+`flash_area_get_sectors`. Решение: слот 4 МБ (1024 сектора) + конфигурируемый
+`MCUBOOT_MAX_IMG_SECTORS` (патч `mcuboot-max-img-sectors.patch`). Образ ~1.4 МБ —
+запас 2.8×.
 
 **Почему это был нестандартный путь.** Апстрим не поддерживает
 PROTECTED+MCUboot (`ESP32S3_APP_FORMAT_LEGACY: default y if BUILD_PROTECTED`);
@@ -1059,20 +1068,25 @@ MCUboot/OTA документирован только для FLAT. Поэтом�
   `.flash.text`/`.flash.rodata`, символы `_image_irom_*`/`_image_drom_*`.
 
 **Сборка (скрипт `build-nuttx-esp32s3.sh phase6-ota-build`):**
-`make context` → esp-hal-3rdparty-патчи → `make bootloader` (вшивает публичный
-ключ) → `make` (MKIMAGE склеивает `nuttx.hex` + `nuttx_user.hex` со сдвигом на
-`KERNEL_IMAGE_SIZE` через `tools/esp32s3/combine_mcuboot_image.py`, затем
-`imgtool sign -k $MCUBOOT_SIGN_KEY`).
+`make context` → esp-hal-3rdparty-патчи → `make bootloader` (клонирует mcuboot,
+вшивает публичный ключ) → mcuboot-патчи (`MCUBOOT_MAX_IMG_SECTORS`) → повторный
+`make bootloader` → `make` (MKIMAGE склеивает `nuttx.hex` + `nuttx_user.hex` со
+сдвигом на `KERNEL_IMAGE_SIZE` через `tools/esp32s3/combine_mcuboot_image.py`,
+затем `imgtool sign -k $MCUBOOT_SIGN_KEY`).
 
 **Прошивка:** `make flash ESPTOOL_BINDIR=./` → `0x0 mcuboot-esp32s3.bin`,
 `0x10000 vefuse.bin`, `0x20000 nuttx.bin` (склеенный подписанный образ).
 
 **Файлы:**
-- `configs/esp32s3-ota.frag` — `APP_FORMAT_MCUBOOT=y` + слоты 6 МБ.
+- `configs/esp32s3-ota.frag` — `APP_FORMAT_MCUBOOT=y` + слоты 4 МБ + перенос
+  `STORAGE_MTD_OFFSET` на `0x860000` (default `0x260000` попадает внутрь primary).
 - `patches/nuttx-esp32s3-ota-userspace-offset.patch` — `USER_IMAGE_OFFSET =
   primary + KERNEL_IMAGE_SIZE` (`esp32s3_userspace.c`).
 - `patches/nuttx-esp32s3-ota-bootloader-sign.patch` — `ESP_SIGN_EC256` +
-  `ESP_USE_TINYCRYPT` + `ESP_SIGN_KEY_FILE` в `Bootloader.mk`.
+  `ESP_USE_TINYCRYPT` + `ESP_SIGN_KEY_FILE` + `ESP_MAX_IMG_SECTORS` в
+  `Bootloader.mk`.
+- `patches/mcuboot-max-img-sectors.patch` — `MCUBOOT_MAX_IMG_SECTORS`
+  переопределяемый через `CONFIG_ESP_MAX_IMG_SECTORS` (к клонированному mcuboot).
 - `patches/nuttx-esp32s3-ota-linker.patch` — `kernel-space.ld` +
   `protected_memory.ld`.
 - `patches/nuttx-esp32s3-ota-configmk.patch` — `Config.mk` (склейка + `-k`) +
@@ -1084,6 +1098,123 @@ MCUboot/OTA документирован только для FLAT. Поэтом�
 шаг**, см. апстрим-док `Documentation/platforms/xtensa/esp32s3/index.rst`
 («MCUBoot and OTA Update»).
 
+### Загрузка на железе — 3 блокера найдено и исправлено (2026-12-25)
+
+Прошивка `0x0 mcuboot-esp32s3.bin` + `0x10000 vefuse.bin` + `0x20000 nuttx.bin`
+(склеенный подписанный образ 4 МБ). Локализация шла по цепочке — каждый
+следующий баг маскировался предыдущим:
+
+1. **Загрузчик со stale-конфигом (слот 1 МБ).** `mcuboot-esp32s3.bin` был
+   пересобран при FLAT-эксперименте (`mcuboot_nsh`, слот 1 МБ) и не пересобран
+   для PROTECTED. MCUboot отвергал образ 4 МБ:
+   `boot_is_header_valid` → `img_size (1 480 065) >= slot_size (1 048 576)`
+   → `Image in the primary slot is not valid!`. **Фикс** — `make bootloader`
+   под PROTECTED-конфигом (даёт `CONFIG_ESP_APPLICATION_SIZE=0x400000`,
+   `MAX_IMG_SECTORS=1024`) + обязательное применение `mcuboot-max-img-sectors.patch`
+   (иначе `MCUBOOT_MAX_IMG_SECTORS=512` — не хватает на 1024 сектора).
+
+2. **`map_rom_segments` в IROM, а не IRAM.** В `kernel-space.ld` записи
+   `esp_loader`/`mmu_hal`/`esp_mmu_map`/`mpu_hal`/`uart_hal` клались в IRAM
+   только под `CONFIG_ESPRESSIF_SIMPLE_BOOT`, не под MCUboot (в отличие от
+   FLAT-скрипта `mcuboot_sections.ld`). `map_rom_segments()` сам мапит IROM,
+   но вызывается из IROM (0x4200dbc0) → курица-яйцо, зависание до
+   `IROM segment aligned`.
+
+3. **Octal-flash инициализация в IROM.** `spi_flash_oct_flash_init`/
+   `esp_rom_spiflash` (`esp_opiflash_init`, `esp_rom_opiflash_cache_mode_config`)
+   реконфигурируют флеш/кэш на ходу из XIP → `IllegalInstruction` (EXCCAUSE=0)
+   в `s_flash_init_mxic`. Тоже сидели внутри блока `SIMPLE_BOOT`.
+
+**Фикс 2+3** — в `kernel-space.ld` добавлен MCUboot-блок в `.iram0.text`/`.rodata`
+(патч `nuttx-esp32s3-ota-linker.patch` перегенерирован):
+`esp_loader`, `mmu_hal`, `esp_mmu_map`, `mpu_hal`, `uart_hal`,
+`esp_rom_spiflash`, `spi_flash_oct_flash_init`, `mspi_timing_tuning`,
+`mspi_timing_config`, `esp32s3_spi_timing`, `spi_flash_hpm_enable`,
+`flash_qio_mode`. Итог: ядро грузит IRAM/DRAM, мапит IROM/DROM
+(`IROM segment aligned lma 0x40000`), поднимает octal-flash.
+
+### 🔴 Осталось: SIGSEGV Wi-Fi на инициализации (до NSH)
+
+Ядро доходит до запуска Wi-Fi и падает ДО `nsh>`:
+```
+esp32s3_userfault_abort: SIGSEGV task wifi: EXCCAUSE=28 EXCVADDR=00000018 PC=4209e264
+```
+`PC=4209e264` = `esf_buf_alloc_dynamic` (Wi-Fi ESF-буфер, секция
+`.wifiextrairam.4`), `EXCVADDR=0x18` = NULL+24 (битый указатель дескриптора
+буфера). В fault-кадре также **мусорный return-адрес** `A0=0x8208d620`
+(невалидный адрес — ни IROM/DROM/IRAM/DRAM/PSRAM), `A8=0x8208d4ca`, `A2=8` —
+признак порчи регистрового окна (класс windowed-ABI из §4.3), а не простого
+«данные не туда». Это **не** документированный в §9 `iob_add_queue` (тот на
+`renew`, `EXCVADDR=0`, `PC=4207b7f0`).
+
+**A/B-тест (2026-12-25):** Simple Boot PROTECTED (`ksta_softap` + `n32r8v.frag`,
+та же плата/PSRAM/octal) собран и прошит — **NSH грузится, Wi-Fi инициализируется
+без краша**. Т.е. краш специфичен для MCUboot-раскладки.
+
+**A/B FLAT+Wi-Fi на MCUboot (2026-12-25):** `sta_softap` (FLAT) + N32R8/octal +
+`APP_FORMAT_MCUBOOT` собран и прошит — **Wi-Fi работает** (`wlan0` UP, MAC
+`68:b6:b3:3d:15:08`, STA `10.0.0.2`; `Kmem` ~282 КБ). При этом FLAT и PROTECTED
+под MCUboot имеют **одинаковую** IROM/DROM-раскладку (`vma 0x42000000`/`0x3c0b0000`).
+⇒ краш **PROTECTED-специфичен**, не общий для MCUboot и не flash-LMA.
+
+**Гипотезы, проверенные и отброшенные:**
+- APB-частота 40 vs 80 МГц — **ложный след** (UART на XTAL 40 МГц корректен).
+- PSRAM-маршрутизация буферов — **нет**: `heap_caps_malloc` роутит в `kmm_malloc`.
+- Смещение 0x20 (IROM/DROM base) — сдвиг кода не убрал краш.
+- **Размер kernel-heap** — `KERNEL_RAM_SIZE` 192→224 КБ (heap ~98→130 КБ) **не
+  помог** (краш тот же `PC=4209e264`); у FLAT `Kmem` ~282 КБ, но использует ~60 КБ,
+  так что и 130 КБ должно хватать → не дефицит SRAM.
+- **WCL/PMS-изоляция** — `esp32s3_isolation.c` конфигурирует split-линии от
+  **linker-символов** (`_world1_vectors`, `_iram_end`, ROM-layout), а не от
+  bootloader ⇒ настройка одинакова для Simple Boot и MCUboot (сдвиг `_iram_end`
+  на ~1.7 КБ из-за большего IRAM не влияет на DRAM-области ядра).
+- **PSRAM / user-heap** — полное отключение PSRAM (`SPIRAM=n`, user-heap → SRAM)
+  **не убрало краш** (тот же `esf_buf_alloc_dynamic`, `PC=4209de00`) ⇒ не PSRAM и
+  не user-heap.
+
+**Текущий статус:** порча регистрового окна windowed-ABI (мусорный `A0`) у
+Wi-Fi-таска, PROTECTED-специфична. Отброшены: APB-клок, PSRAM-маршрутизация и
+PSRAM целиком, 0x20-смещение, flash-LMA, kernel-heap, WCL/PMS-раскладка.
+
+**Сравнение `bootloader_init()` (Simple Boot) vs MCUboot (2026-12-25):** часы
+**идентичны** — `bootloader_clock_configure()` у MCUboot-загрузчика (911dbec)
+и NuttX-варианта одинаковы, оба зовут `rtc_clk_init(clk_cfg)` с 80 МГц (полный
+PLL/RTC slow-clock инит); `CONFIG_BOOTLOADER_CPU_CLK_FREQ_MHZ=80` ==
+`CPU_CLK_FREQ_MHZ_BTLD=80`. Прочие функции `bootloader_init()` (mem/APM-фильтры,
+efuse virtual, console, ext_mem/cache+MMU, flash XMC, WDT) дублируются NuttX-путём
+MCUboot (`configure_cpu_caches`/`esp_mmu_map_init`/`spi_flash_init_chip_state`/
+`esp32s3_lowsetup`/`esp32s3_wdt_early_deinit`) ⇒ **трасса загрузки не различает
+часы/инициализацию**, root-cause не здесь.
+
+**Открытый след (главный кандидат):** в fault-кадре `PS=0x60530` → **PS.UM=1**
+(Wi-Fi-таск в user-мире WORLD1, как в §9), а WCL/PMS (`isolation_configure_dram`)
+даёт WORLD1 `ACCESS_NONE` на весь DRAM. Wi-Fi-таск (user-мир) не может достучаться
+до SRAM-пула буферов (kernel-heap WORLD0) → `esf_buf_alloc_dynamic` ловит NULL-дескриптор
+(`A2=8`). Почему на Simple Boot это не проявляется (или проявляется иначе) — не
+выяснено. Дальше: сравнить PS.UM/world Wi-Fi-таска между Simple Boot и MCUboot,
+либо разбор §4.3 (windowed-ABI + user-heap + WCL/PMS).
+
+**Уточнение (2026-12-25): PS.UM=1 — это норма, не корень.** `up_initial_state()`
+ставит `xcp->regs[REG_PS] = PS_UM` **всем** задачам (и ядро-тредам тоже, не только
+user-таскам); а WCL/PMS-изоляция (`isolation_configure_iram/dram`) скомпилирована
+**только под `CONFIG_BUILD_KERNEL`** (`#ifdef CONFIG_BUILD_KERNEL`, строки 76/237/469
+`esp32s3_isolation.c`) — в PROTECTED она **не активна**. Т.е. гипотеза «PS.UM=1 →
+WCL/PMS запрещает SRAM → NULL-дескриптор» **неверна**; PS.UM=1 у Wi-Fi-таска — штат,
+и одинаков в Simple Boot и MCUboot.
+
+**JTAG-отладка (2026-12-25): конкретный след — порча адресов кода.** В fault-кадре
+возвратный адрес `A0` и `A8` — **валидные IROM-адреса с искажёнными старшими битами**:
+`0x4208cfe0` (внутри `esf_buf_setup`, реальный return `call8 esf_buf_setup_static`) →
+`0x8208cfe0`; `0x4208ce8a` (return `esf_buf_recycle_default_handler`) → `0x8208ce8a`.
+Т.е. старшие 2 бита меняются `01`→`10` (`0x40000000`→`0x80000000`, т.е. `+0x40000000`
+= ROM-base к IROM-адресу). SRAM-адреса (`A1/A5/A9/A10/A13 = 0x3fcx`) — **не тронуты**.
+Коррупция воспроизводимая (всегда +0x40000000), не случайный мусор. `window_overflow8/
+underflow8`-хендлеры сохраняют a0-a3 в регистровый файл (не стек), т.е. спилл/филл
+окна return-адрес не портят. ⇒ портится сам **PC/функциональный указатель** (кто-то
+вычисляет адрес кода как `flash_addr + 0x40000000` = «ROM-high»), затем CPU прыгает на
+0x8208xxxx. Где именно — не локализовано (время). Дальше: ловить момент порчи PC
+(watchpoint/трасса `esf_buf_setup` → `esf_buf_alloc_dynamic`), сравнить с FLAT-сборкой.
+
 **Замечания:**
 - Ключ подписи — `/opt/src/ota-keys/mcuboot-ecdsa.pem` (СЕКРЕТ, вне git;
   `.gitignore` игнорирует `*.pem`/`*.key`/`ota-keys/`/`nuttx+user.bin`).
@@ -1092,3 +1223,6 @@ MCUboot/OTA документирован только для FLAT. Поэтом�
 - MCUboot загружает только IRAM/DRAM и прыгает на entry (`__start`); IROM/DROM
   XIP-мапит сам `__start()` через `_image_*`; userspace загружает ядро через
   `esp32s3_userspace.c` по `USER_IMAGE_OFFSET`.
+- **Переезд `/data` (storage MTD):** Simple Boot держал `/data` на `0x200000`,
+  что при OTA попадает внутрь primary-слота (затёрло бы креды Wi-Fi/SSH). В
+  `esp32s3-ota.frag` `STORAGE_MTD_OFFSET` перенесён на `0x860000`.

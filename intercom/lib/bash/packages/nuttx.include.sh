@@ -254,6 +254,32 @@ function nuttx_apply_esp_hal_patches() {
     return 0
 }
 
+# @description Применить наши патчи к клонированному mcuboot (идемпотентно)
+# mcuboot клонируется при первом `make bootloader` (Bootloader.mk). Патчи
+# применяются ПОСЛЕ клона и ДО сборки bootloader (см. nuttx_build_ota).
+# @exitcode 0 успешно
+function nuttx_apply_mcuboot_patches() {
+    local MCUBOOT_PATH="${NUTTX_SRC_PATH}/arch/xtensa/src/esp32s3/bootloader/mcuboot"
+    local MCUBOOT_PATCHES_DIR="${INTERCOM_ROOT}/patches"
+    local patch
+
+    if [[ ! -d "${MCUBOOT_PATH}/boot/espressif" ]]; then
+        echo "WARN: mcuboot not cloned yet at ${MCUBOOT_PATH}" >&2
+        return 0
+    fi
+
+    for patch in "${MCUBOOT_PATCHES_DIR}"/mcuboot-*.patch; do
+        [[ -f "${patch}" ]] || continue
+        echo "Applying mcuboot patch: $(basename "${patch}")"
+        if ! git -C "${MCUBOOT_PATH}" apply --check "${patch}" 2>/dev/null; then
+            echo "  (already applied or does not apply cleanly — skipping)"
+            continue
+        fi
+        git -C "${MCUBOOT_PATH}" apply "${patch}" || return $?
+    done
+    return 0
+}
+
 # @description Собрать ядро PROTECTED + user-образ (NSH)
 # Два этапа: `make context` готовит esp-hal-3rdparty (checkout + внутренние
 # mbedtls-патчи), затем наши esp-hal-3rdparty патчи, затем полный `make`
@@ -320,10 +346,18 @@ function nuttx_build_ota() {
     # Этап 2: применить наши esp-hal-3rdparty патчи (теряются при make context).
     nuttx_apply_esp_hal_patches || return $?
 
-    # Этап 3: MCUboot bootloader (вшивает публичный ключ ECDSA P-256).
+    # Этап 3: MCUboot bootloader (первый проход — клонирует mcuboot, если его
+    # ещё нет, и собирает с дефолтным MCUBOOT_MAX_IMG_SECTORS).
     make bootloader || return $?
 
-    # Этап 4: полная сборка (kernel + user склеиваются и подписываются в MKIMAGE).
+    # Этап 4: применить патчи mcuboot (MCUBOOT_MAX_IMG_SECTORS конфигурируемый),
+    # затем пересобрать bootloader с учётом патчей (build-dir удаляется после
+    # каждой сборки, поэтому форс через удаление бинаря).
+    nuttx_apply_mcuboot_patches || return $?
+    rm -f mcuboot-esp32s3.bin
+    make bootloader || return $?
+
+    # Этап 5: полная сборка (kernel + user склеиваются и подписываются в MKIMAGE).
     make -j"$(nproc --all)" || return $?
 
     local COMMAND_CHAIN_RESULT=$?

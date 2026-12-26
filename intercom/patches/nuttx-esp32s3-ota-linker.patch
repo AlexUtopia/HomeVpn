@@ -1,5 +1,5 @@
 diff --git a/boards/xtensa/esp32s3/common/scripts/kernel-space.ld b/boards/xtensa/esp32s3/common/scripts/kernel-space.ld
-index 1e33d5df35..764078bc3e 100644
+index 1e33d5df35..d4aee4de60 100644
 --- a/boards/xtensa/esp32s3/common/scripts/kernel-space.ld
 +++ b/boards/xtensa/esp32s3/common/scripts/kernel-space.ld
 @@ -54,6 +54,76 @@ ENTRY(_stext)
@@ -89,7 +89,37 @@ index 1e33d5df35..764078bc3e 100644
  
    .iram0.text :
    {
-@@ -258,6 +331,9 @@ SECTIONS
+@@ -135,6 +208,29 @@ SECTIONS
+     *libkarch.a:cache_utils.*(.literal .literal.* .text .text.*)
+     *libkarch.a:memspi_host_driver.*(.literal .literal.* .text .text.*)
+ 
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++    /* MCUboot runs map_rom_segments() before the kernel flash mapping
++     * exists, so everything it reaches has to be resident.
++     */
++
++    *libkarch.a:*esp_loader.*(.literal .text .literal.* .text.*)
++    *libkarch.a:*mmu_hal.*(.literal .text .literal.* .text.*)
++    *libkarch.a:*esp_mmu_map.*(.literal .text .literal.* .text.*)
++    *libkarch.a:*mpu_hal.*(.literal .text .literal.* .text.*)
++    *libkarch.a:*uart_hal.*(.literal .text .literal.* .text.*)
++
++    /* Octal (OPI) flash bring-up reconfigures the flash/cache while it runs
++     * from flash, so it must be resident just like under Simple Boot. */
++
++    *libkarch.a:*esp_rom_spiflash.*(.literal .text .literal.* .text.*)
++    *libkarch.a:*flash_qio_mode.*(.literal .text .literal.* .text.*)
++    *libkarch.a:*mspi_timing_tuning.*(.literal .text .literal.* .text.*)
++    *libkarch.a:*mspi_timing_config.*(.literal .text .literal.* .text.*)
++    *libkarch.a:esp32s3_spi_timing.*(.literal .text .literal.* .text.*)
++    *libkarch.a:*spi_flash_oct_flash_init.*(.literal .text .literal.* .text.*)
++    *libkarch.a:*spi_flash_hpm_enable.*(.literal .text .literal.* .text.*)
++#endif
++
+ #ifdef CONFIG_ESPRESSIF_SIMPLE_BOOT
+     /* Simple boot runs bootloader_init() and map_rom_segments() before any
+      * flash mapping exists, so everything they reach has to be resident.
+@@ -258,6 +354,9 @@ SECTIONS
  
      _iram_end = ABSOLUTE(.);
    } >KIRAM
@@ -99,17 +129,38 @@ index 1e33d5df35..764078bc3e 100644
  
    /* Shared RAM */
  
-@@ -424,8 +500,17 @@ SECTIONS
+@@ -350,6 +449,20 @@ SECTIONS
+     *libkarch.a:esp_mmu_map.*(.rodata .rodata.*)
+     *libkarch.a:ext_mem_layout.*(.rodata .rodata.*)
+ 
++#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
++    *libkarch.a:*esp_loader.*(.rodata .rodata.*)
++    *libkarch.a:*mmu_hal.*(.rodata .rodata.*)
++    *libkarch.a:*mpu_hal.*(.rodata .rodata.*)
++    *libkarch.a:*uart_hal.*(.rodata .rodata.*)
++    *libkarch.a:*esp_rom_spiflash.*(.rodata .rodata.*)
++    *libkarch.a:*mspi_timing_tuning.*(.rodata .rodata.*)
++    *libkarch.a:*mspi_timing_config.*(.rodata .rodata.*)
++    *libkarch.a:esp32s3_spi_timing.*(.rodata .rodata.*)
++    *libkarch.a:*spi_flash_oct_flash_init.*(.rodata .rodata.*)
++    *libkarch.a:*spi_flash_hpm_enable.*(.rodata .rodata.*)
++    *libkarch.a:*flash_qio_mode.*(.rodata .rodata.*)
++#endif
++
+ #ifdef CONFIG_ESPRESSIF_SIMPLE_BOOT
+     *libkarch.a:*esp_loader.*(.rodata .rodata.*)
+     *libkarch.a:*brownout.*(.rodata .rodata.*)
+@@ -424,8 +537,17 @@ SECTIONS
  
      _sheap = ABSOLUTE(.);
    } >KDRAM
 +#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
 +    AT>KERNEL_ROM
 +#endif
- 
++
 +#ifdef CONFIG_ESP32S3_APP_FORMAT_MCUBOOT
 +  /* Force 64KB alignment so VMA % 64KB == LMA % 64KB (external flash MMU). */
-+
+ 
 +  .flash.text : ALIGN(0x10000)
 +#else
    .flash.text :
@@ -117,7 +168,7 @@ index 1e33d5df35..764078bc3e 100644
    {
      _stext = .;
      _instruction_reserved_start = ABSOLUTE(.);
-@@ -447,6 +532,9 @@ SECTIONS
+@@ -447,6 +569,9 @@ SECTIONS
      _instruction_reserved_end = ABSOLUTE(.);
      _etext = .;
    } >KIROM
@@ -127,7 +178,7 @@ index 1e33d5df35..764078bc3e 100644
  
    .flash_rodata_dummy (NOLOAD) :
    {
-@@ -470,7 +558,13 @@ SECTIONS
+@@ -470,7 +595,13 @@ SECTIONS
      _rodata_reserved_start = .;
    } >KDROM
  
@@ -141,7 +192,7 @@ index 1e33d5df35..764078bc3e 100644
    {
      _rodata_reserved_start = ABSOLUTE(.);
      _srodata = ABSOLUTE(.);
-@@ -547,10 +641,14 @@ SECTIONS
+@@ -547,10 +678,14 @@ SECTIONS
  
      . = ALIGN(4);
    } >KDROM
@@ -159,7 +210,7 @@ index 1e33d5df35..764078bc3e 100644
     */
  
    _image_irom_vma = ADDR(.flash.text);
-@@ -562,6 +660,12 @@ SECTIONS
+@@ -562,6 +697,12 @@ SECTIONS
    _image_drom_lma = LOADADDR(.flash.rodata);
    _image_drom_size = LOADADDR(.flash.rodata) + SIZEOF(.flash.rodata) -
                       _image_drom_lma;

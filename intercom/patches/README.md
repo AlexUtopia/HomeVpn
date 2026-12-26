@@ -191,7 +191,15 @@ NULL → крэш `uw_update_context_1` (`context->ra == 0`). Ядру C++-фр�
 ### `nuttx-esp32s3-ota-bootloader-sign.patch` (применять к `apache/nuttx`)
 | Файл | Что делает |
 |---|---|
-| `arch/xtensa/src/esp32s3/Bootloader.mk` | При заданном `MCUBOOT_SIGN_KEY` добавить в `bootloader.conf`: `CONFIG_ESP_SIGN_EC256`, `CONFIG_ESP_USE_TINYCRYPT`, `CONFIG_ESP_SIGN_KEY_FILE=$(MCUBOOT_SIGN_KEY)` — MCUboot вшивает публичный ключ и проверяет подпись. |
+| `arch/xtensa/src/esp32s3/Bootloader.mk` | При заданном `MCUBOOT_SIGN_KEY` добавить в `bootloader.conf`: `CONFIG_ESP_SIGN_EC256`, `CONFIG_ESP_USE_TINYCRYPT`, `CONFIG_ESP_SIGN_KEY_FILE=$(MCUBOOT_SIGN_KEY)` — MCUboot вшивает публичный ключ и проверяет подпись. Также добавляет `CONFIG_ESP_MAX_IMG_SECTORS = OTA_SLOT_SIZE / 4096` (иначе 6/4-МБ слоты переполняют карту секторов). |
+
+### `mcuboot-max-img-sectors.patch` (применять к `mcu-tools/mcuboot`, коммит `8a07053d`)
+| Файл | Что делает |
+|---|---|
+| `boot/espressif/hal/include/mcuboot_config/mcuboot_config.h` | `MCUBOOT_MAX_IMG_SECTORS` делается переопределяемым через `CONFIG_ESP_MAX_IMG_SECTORS` (default остаётся 512). Без этого слот > 2 МБ переполняет `dram_seg` загрузчика (StoreProhibited в `flash_area_get_sectors`). |
+
+Применяется скриптом автоматически после клона mcuboot (`nuttx_apply_mcuboot_patches`
+в `nuttx_build_ota`).
 
 ### `nuttx-esp32s3-ota-linker.patch` (применять к `apache/nuttx`)
 | Файл | Что делает |
@@ -214,6 +222,9 @@ cd nuttx && git apply \
   intercom/patches/nuttx-esp32s3-ota-linker.patch \
   intercom/patches/nuttx-esp32s3-ota-configmk.patch
 ```
+
+`mcuboot-max-img-sectors.patch` применяется автоматически к клонированному
+`mcuboot` (`nuttx_apply_mcuboot_patches`), вручную не нужен.
 
 Затем `build-nuttx-esp32s3.sh phase6-ota-build` (нужен `MCUBOOT_SIGN_KEY` —
 приватный ключ ECDSA P-256 вне репозитория).
