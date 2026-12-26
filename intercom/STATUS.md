@@ -1256,6 +1256,23 @@ XIP-код читается со сдвигом, `entry`-пролог теряе
 `.wifirxiram`, `.wifislpiram`, `.wifislprxiram`), чтобы секции получили 64 КБ-выравнивание
 `VMA/LMA`. Патч `nuttx-esp32s3-ota-linker.patch` перегенерирован.
 
+### Страховка: пост-линк-проверка выравнивания (2026-12-26)
+
+Чтобы не ловить такие сдвиги на железе (особенно при включении новых драйверов —
+BLE и т.п.), добавлен скрипт `intercom/scripts/check-map-alignment.py`: он парсит
+`nuttx.map` и падает при нарушении `VMA % 64KB == LMA % 64KB` у любой flash-mapped
+секции (окна IROM `0x42000000`/DROM `0x3C000000`). Вызывается из `nuttx_build_ota`/
+`nuttx_build_protected` (функция `nuttx_check_map_alignment`) после `make`.
+
+**Сразу нашёл второй экземпляр того же класса (латентный):** orphan-секции
+`.rtc.data.0` (`VMA 0x3c0c8768` / `LMA 0xd8764`, сдвиг 4 байта) и `.rtc.force_slow.3`
+(выровнена) из `esp_rtc.o`/`sleep_modes.o` не описаны в PROTECTED `kernel-space.ld`
+(в `mcuboot_sections.ld` есть `.rtc.data` → `rtc_data_seg`). PROTECTED намеренно не
+держит RTC-данные (`.metadata` RTC-поля = 0 → MCUboot их не грузит), поэтому секции
+висят orphan'ами в DROM. Плата грузится (RTC-данные в текущем сценарии не читаются),
+но это тот же класс бага — нужен отдельный фикс (либо `DISCARD` RTC-секций, либо
+`.rtc.data` + RTC-сегмент в `.metadata`).
+
 **Замечания:**
 - Ключ подписи — `/opt/src/ota-keys/mcuboot-ecdsa.pem` (СЕКРЕТ, вне git;
   `.gitignore` игнорирует `*.pem`/`*.key`/`ota-keys/`/`nuttx+user.bin`).

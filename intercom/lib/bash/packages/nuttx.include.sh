@@ -280,6 +280,32 @@ function nuttx_apply_mcuboot_patches() {
     return 0
 }
 
+# @description Пост-линк-проверка выравнивания XIP-секций ядра (64 КБ MMU)
+# Внешний-flash MMU мапит XIP-секции страницами по 64 КБ, поэтому у каждой
+# flash-mapped секции (IROM/DROM окна) должно быть VMA % 64KB == LMA % 64KB.
+# Если секция (например, orphan-секция Wi-Fi/BT-блоба, не описанная в
+# kernel-space.ld) получает LMA с нарушением — XIP-код читается со сдвигом и
+# падает на железе (см. STATUS.md §17). Проверка ловит это на этапе сборки.
+# @arg $1 string Путь к nuttx.map (по умолчанию ${NUTTX_SRC_PATH}/nuttx.map)
+# @exitcode 0 выравнивание корректно (или скрипт/карта отсутствуют); 1 нарушение
+function nuttx_check_map_alignment() {
+    local MAP_PATH="${1:-${NUTTX_SRC_PATH}/nuttx.map}"
+    local CHECK_SCRIPT="${INTERCOM_ROOT}/scripts/check-map-alignment.py"
+
+    if [[ ! -f "${CHECK_SCRIPT}" ]]; then
+        echo "WARN: check-map-alignment.py not found: ${CHECK_SCRIPT}" >&2
+        return 0
+    fi
+
+    if [[ ! -f "${MAP_PATH}" ]]; then
+        echo "WARN: nuttx.map not found: ${MAP_PATH}" >&2
+        return 0
+    fi
+
+    python3 "${CHECK_SCRIPT}" "${MAP_PATH}" || return $?
+    return 0
+}
+
 # @description Собрать ядро PROTECTED + user-образ (NSH)
 # Два этапа: `make context` готовит esp-hal-3rdparty (checkout + внутренние
 # mbedtls-патчи), затем наши esp-hal-3rdparty патчи, затем полный `make`
@@ -299,6 +325,9 @@ function nuttx_build_protected() {
 
     # Этап 3: полная сборка (context уже выполнен).
     make -j"$(nproc --all)" || return $?
+
+    # Этап 4: пост-линк-проверка выравнивания XIP-секций (64 КБ MMU).
+    nuttx_check_map_alignment || return $?
 
     local COMMAND_CHAIN_RESULT=$?
     popd
@@ -359,6 +388,9 @@ function nuttx_build_ota() {
 
     # Этап 5: полная сборка (kernel + user склеиваются и подписываются в MKIMAGE).
     make -j"$(nproc --all)" || return $?
+
+    # Этап 6: пост-линк-проверка выравнивания XIP-секций (64 КБ MMU).
+    nuttx_check_map_alignment || return $?
 
     local COMMAND_CHAIN_RESULT=$?
     popd
