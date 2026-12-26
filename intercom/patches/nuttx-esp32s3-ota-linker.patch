@@ -1,5 +1,5 @@
 diff --git a/boards/xtensa/esp32s3/common/scripts/kernel-space.ld b/boards/xtensa/esp32s3/common/scripts/kernel-space.ld
-index 1e33d5df35..d4aee4de60 100644
+index 1e33d5df35..c3055c206d 100644
 --- a/boards/xtensa/esp32s3/common/scripts/kernel-space.ld
 +++ b/boards/xtensa/esp32s3/common/scripts/kernel-space.ld
 @@ -54,6 +54,76 @@ ENTRY(_stext)
@@ -168,7 +168,30 @@ index 1e33d5df35..d4aee4de60 100644
    {
      _stext = .;
      _instruction_reserved_start = ABSOLUTE(.);
-@@ -447,6 +569,9 @@ SECTIONS
+@@ -436,6 +558,22 @@ SECTIONS
+     *(.fini)
+     *(.gnu.version)
+ 
++    /* Wi-Fi blob code sections.  These are referenced by the precompiled
++     * libnet80211/libpp Wi-Fi libraries and MUST be placed in .flash.text
++     * (64KB-aligned, VMA % 64KB == LMA % 64KB).  If left as orphans the
++     * linker assigns them an LMA that violates the external-flash MMU
++     * alignment constraint, shifting the XIP code by a few bytes and
++     * skipping the `entry` prologue (see STATUS.md §17: Wi-Fi crash
++     * `esf_buf_alloc_dynamic`, EXCVADDR=0x18).
++     */
++
++    *(EXCLUDE_FILE(*libnet80211.a *libpp.a) .wifi0iram EXCLUDE_FILE(*libnet80211.a *libpp.a) .wifi0iram.*)
++    *(.wifiextrairam .wifiextrairam.*)
++    *(EXCLUDE_FILE(*libpp.a) .wifiorslpiram EXCLUDE_FILE(*libpp.a) .wifiorslpiram.*)
++    *(EXCLUDE_FILE(*libnet80211.a *libpp.a) .wifirxiram EXCLUDE_FILE(*libnet80211.a *libpp.a) .wifirxiram.*)
++    *(.wifislpiram .wifislpiram.*)
++    *(EXCLUDE_FILE(*libnet80211.a *libpp.a) .wifislprxiram EXCLUDE_FILE(*libnet80211.a *libpp.a) .wifislprxiram.*)
++
+     /* CPU will try to prefetch up to 16 bytes of instructions.
+      * This means that any configuration (e.g. MMU, PMS) must allow
+      * safe access to up to 16 bytes after the last real instruction, add
+@@ -447,6 +585,9 @@ SECTIONS
      _instruction_reserved_end = ABSOLUTE(.);
      _etext = .;
    } >KIROM
@@ -178,7 +201,7 @@ index 1e33d5df35..d4aee4de60 100644
  
    .flash_rodata_dummy (NOLOAD) :
    {
-@@ -470,7 +595,13 @@ SECTIONS
+@@ -470,7 +611,13 @@ SECTIONS
      _rodata_reserved_start = .;
    } >KDROM
  
@@ -192,7 +215,7 @@ index 1e33d5df35..d4aee4de60 100644
    {
      _rodata_reserved_start = ABSOLUTE(.);
      _srodata = ABSOLUTE(.);
-@@ -547,10 +678,14 @@ SECTIONS
+@@ -547,10 +694,14 @@ SECTIONS
  
      . = ALIGN(4);
    } >KDROM
@@ -210,7 +233,7 @@ index 1e33d5df35..d4aee4de60 100644
     */
  
    _image_irom_vma = ADDR(.flash.text);
-@@ -562,6 +697,12 @@ SECTIONS
+@@ -562,6 +713,12 @@ SECTIONS
    _image_drom_lma = LOADADDR(.flash.rodata);
    _image_drom_size = LOADADDR(.flash.rodata) + SIZEOF(.flash.rodata) -
                       _image_drom_lma;

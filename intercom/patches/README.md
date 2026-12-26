@@ -205,7 +205,7 @@ NULL → крэш `uw_update_context_1` (`context->ra == 0`). Ядру C++-фр�
 | Файл | Что делает |
 |---|---|
 | `boards/.../common/scripts/protected_memory.ld` | Регионы `kernel_metadata` (0x20, 0x60) + `KERNEL_ROM` (0x80); `KIROM`→`0x42000000`, `KDROM`→`0x3c000080` (под `APP_FORMAT_MCUBOOT`), чтобы `VMA % 64K == LMA % 64K`. |
-| `boards/.../common/scripts/kernel-space.ld` | Секция `.metadata` (magic `0xace637d3` + entry + IRAM/DRAM/IROM/DROM), `AT>KERNEL_ROM` у загружаемых секций, `ALIGN(0x10000)` у `.flash.text`/`.flash.rodata`, символы `_image_irom_*`/`_image_drom_*` (под MCUboot). |
+| `boards/.../common/scripts/kernel-space.ld` | Секция `.metadata` (magic `0xace637d3` + entry + IRAM/DRAM/IROM/DROM), `AT>KERNEL_ROM` у загружаемых секций, `ALIGN(0x10000)` у `.flash.text`/`.flash.rodata`, символы `_image_irom_*`/`_image_drom_*` (под MCUboot). Также Wi-Fi wildcard'ы (`.wifi0iram`/`.wifiextrairam`/`.wifiorslpiram`/`.wifirxiram`/`.wifislpiram`/`.wifislprxiram`) в `.flash.text` — иначе orphan-секции получают LMA со сдвигом на 3 байта (нарушение `VMA % 64K == LMA % 64K`) и Wi-Fi крашится в `esf_buf_alloc_dynamic` (см. STATUS.md §17). |
 
 ### `nuttx-esp32s3-ota-configmk.patch` (применять к `apache/nuttx`)
 | Файл | Что делает |

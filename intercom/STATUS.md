@@ -1088,14 +1088,15 @@ MCUboot/OTA документирован только для FLAT. Поэтом�
 - `patches/mcuboot-max-img-sectors.patch` — `MCUBOOT_MAX_IMG_SECTORS`
   переопределяемый через `CONFIG_ESP_MAX_IMG_SECTORS` (к клонированному mcuboot).
 - `patches/nuttx-esp32s3-ota-linker.patch` — `kernel-space.ld` +
-  `protected_memory.ld`.
+  `protected_memory.ld` (в т.ч. Wi-Fi wildcard'ы — фикс orphan-сдвига, см. ниже).
 - `patches/nuttx-esp32s3-ota-configmk.patch` — `Config.mk` (склейка + `-k`) +
   новый `tools/esp32s3/combine_mcuboot_image.py`.
 
-**Проверено (сборочно):** `imgtool verify -k <ключ> nuttx.bin` →
-«Image was correctly validated» (версия 0.0.0+0, digest совпадает). Загрузка
-на железе и OTA-обновление (переключение primary/secondary) — **следующий
-шаг**, см. апстрим-док `Documentation/platforms/xtensa/esp32s3/index.rst`
+**Проверено:** `imgtool verify -k <ключ> nuttx.bin` → «Image was correctly
+validated». Загрузка на железе ✅ (после фикса Wi-Fi wildcard'ов, см. ниже):
+MCUboot грузит primary-слот → NSH, `wlan0` MAC `68:b6:b3:3d:15:08` UP. Осталось
+проверить полное OTA-обновление (переключение primary/secondary), см.
+апстрим-док `Documentation/platforms/xtensa/esp32s3/index.rst`
 («MCUBoot and OTA Update»).
 
 ### Загрузка на железе — 3 блокера найдено и исправлено (2026-12-25)
@@ -1141,11 +1142,11 @@ esp32s3_userfault_abort: SIGSEGV task wifi: EXCCAUSE=28 EXCVADDR=00000018 PC=420
 ```
 `PC=4209e264` = `esf_buf_alloc_dynamic` (Wi-Fi ESF-буфер, секция
 `.wifiextrairam.4`), `EXCVADDR=0x18` = NULL+24 (битый указатель дескриптора
-буфера). В fault-кадре также **мусорный return-адрес** `A0=0x8208d620`
-(невалидный адрес — ни IROM/DROM/IRAM/DRAM/PSRAM), `A8=0x8208d4ca`, `A2=8` —
-признак порчи регистрового окна (класс windowed-ABI из §4.3), а не простого
-«данные не туда». Это **не** документированный в §9 `iob_add_queue` (тот на
-`renew`, `EXCVADDR=0`, `PC=4207b7f0`).
+буфера). В fault-кадре return-адреса `A0=0x8208d620`, `A8=0x8208d4ca`, `A2=8` —
+это **НОРМА `call8`**: биты [31:30] адреса возврата хранят `CALLINC` (`0b10` для
+`call8`), поэтому `0x4208d620` в регистре выглядит как `0x8208d620` (см. ниже
+«Windowed ABI, не порча»), а не порча окна. Это **не** документированный в §9
+`iob_add_queue` (тот на `renew`, `EXCVADDR=0`, `PC=4207b7f0`).
 
 **A/B-тест (2026-12-25):** Simple Boot PROTECTED (`ksta_softap` + `n32r8v.frag`,
 та же плата/PSRAM/octal) собран и прошит — **NSH грузится, Wi-Fi инициализируется
@@ -1172,9 +1173,10 @@ esp32s3_userfault_abort: SIGSEGV task wifi: EXCCAUSE=28 EXCVADDR=00000018 PC=420
   **не убрало краш** (тот же `esf_buf_alloc_dynamic`, `PC=4209de00`) ⇒ не PSRAM и
   не user-heap.
 
-**Текущий статус:** порча регистрового окна windowed-ABI (мусорный `A0`) у
-Wi-Fi-таска, PROTECTED-специфична. Отброшены: APB-клок, PSRAM-маршрутизация и
-PSRAM целиком, 0x20-смещение, flash-LMA, kernel-heap, WCL/PMS-раскладка.
+**Текущий статус:** NULL-разыменование `EXCVADDR=0x18` в `esf_buf_alloc_dynamic`
+(инициализация ESF-пулов Wi-Fi), PROTECTED-специфично. Отброшены: APB-клок,
+PSRAM-маршрутизация и PSRAM целиком, 0x20-смещение, flash-LMA, kernel-heap,
+WCL/PMS-раскладка, «порча return-адресов» (это Windowed ABI, см. ниже).
 
 **Сравнение `bootloader_init()` (Simple Boot) vs MCUboot (2026-12-25):** часы
 **идентичны** — `bootloader_clock_configure()` у MCUboot-загрузчика (911dbec)
@@ -1202,18 +1204,57 @@ user-таскам); а WCL/PMS-изоляция (`isolation_configure_iram/dram`
 WCL/PMS запрещает SRAM → NULL-дескриптор» **неверна**; PS.UM=1 у Wi-Fi-таска — штат,
 и одинаков в Simple Boot и MCUboot.
 
-**JTAG-отладка (2026-12-25): конкретный след — порча адресов кода.** В fault-кадре
-возвратный адрес `A0` и `A8` — **валидные IROM-адреса с искажёнными старшими битами**:
-`0x4208cfe0` (внутри `esf_buf_setup`, реальный return `call8 esf_buf_setup_static`) →
-`0x8208cfe0`; `0x4208ce8a` (return `esf_buf_recycle_default_handler`) → `0x8208ce8a`.
-Т.е. старшие 2 бита меняются `01`→`10` (`0x40000000`→`0x80000000`, т.е. `+0x40000000`
-= ROM-base к IROM-адресу). SRAM-адреса (`A1/A5/A9/A10/A13 = 0x3fcx`) — **не тронуты**.
-Коррупция воспроизводимая (всегда +0x40000000), не случайный мусор. `window_overflow8/
-underflow8`-хендлеры сохраняют a0-a3 в регистровый файл (не стек), т.е. спилл/филл
-окна return-адрес не портят. ⇒ портится сам **PC/функциональный указатель** (кто-то
-вычисляет адрес кода как `flash_addr + 0x40000000` = «ROM-high»), затем CPU прыгает на
-0x8208xxxx. Где именно — не локализовано (время). Дальше: ловить момент порчи PC
-(watchpoint/трасса `esf_buf_setup` → `esf_buf_alloc_dynamic`), сравнить с FLAT-сборкой.
+**JTAG-отладка (2026-12-25→26): `+0x40000000` — это НЕ порча, а Windowed ABI.** В
+fault-кадре return-адреса `A0`/`A8` выглядят как IROM-адреса со «сломанными» старшими
+битами: `0x4208cfe0`→`0x8208cfe0`, `0x4208ce8a`→`0x8208ce8a`, `0x4208d620`→`0x8208d620`.
+Раньше это читалось как «порча адресов кода +0x40000000». На деле это **штатное
+поведение Windowed ABI**: `call8` аппаратно пишет в биты [31:30] адреса возврата
+значение `CALLINC` (=2 для `call8`, `0b10`), поэтому адрес `0x42xxxxxx` (`0b01…`) в
+регистре превращается в `0x82xxxxxx` (`0b10…`); `retw` восстанавливает биты [31:30]
+из собственного PC. `+0x40000000` = ровно смена `01→10` в [31:30], не коррупция.
+
+⇒ **гипотеза «порча PC/функционального указателя» закрыта.** SRAM-адреса в кадре
+(`A1/A5/… = 0x3fcx`) тоже не тронуты. Остаётся единственный факт: `EXCVADDR=0x18` =
+чтение `NULL+24` внутри `esf_buf_alloc_dynamic`.
+
+**Статический разбор (2026-12-26, дизассемблер + map + readelf + JTAG):**
+- `esf_buf_alloc_dynamic` исполняется из IROM (`0x4209de00`, секция `.wifiextrairam.4`).
+- Функция читает контекст пула `a2` (`+8/+12/+14/+16`) и ROM-глобалы
+  `g_osi_funcs_p` (`0x3fcef940`), `g_wifi_global_lock` (`0x3fcef91c`), `g_lmac_cnt`
+  (`0x3fc9ec90`, `.bss`) и вызывает через них функции (`l32i a8,a8,84; callx8 a8`).
+- `g_osi_funcs_p`/`g_wifi_global_lock`/`g_lmac_cnt_ptr` — **легитимные абсолютные
+  символы** из `esp32s3.rom.ld` (ROM-reserved DRAM), не «битые»; `g_lmac_cnt` —
+  обычный `.bss` OBJECT.
+- **`USER_IMAGE_OFFSET` корректен** (проверено байт-в-байт по `nuttx.bin`): заголовок
+  user-образа лежит ровно на флеш `0x120000` = `USER_IMAGE_OFFSET`. `imgtool
+  --pad-header -H 32` перезаписывает зарезервированные 0x20 байт (линкер уже оставил
+  `.metadata` на LMA `0x20`), а не сдвигает содержимое. Гипотеза «off-by-0x20» закрыта.
+
+### ✅ КОРЕНЬ: orphan-секции `.wifiextrairam.*` нарушают выравнивание MMU (2026-12-26)
+
+JTAG-кадр на входе в `esf_buf_alloc_dynamic`: `PC=0x4209de00`, `EXCCAUSE=28`,
+`EXCVADDR=0x18`, `a2=8`. Первая инструкция функции — `l16ui a5, a2, 16`
+(= адрес `8+16 = 0x18`) → краш на чтении `0x18`.
+
+Решающая улика — **сдвиг кода на 3 байта** между ELF и платой:
+- ELF `nuttx` в `0x4209de00` содержит `entry a1, 48` (байты `36 61 00`), за ним
+  `l16ui a5, a2, 16` в `0x4209de03`.
+- На плате (через JTAG, в состоянии краша) в `0x4209de00` лежит уже `l16ui`
+  (байты `52 12 08`) — т.е. **пролог `entry` пропущен**, код сдвинут на 3 байта.
+
+Причина — **orphan-секция `.wifiextrairam.4` не описана в `kernel-space.ld`**
+(в отличие от `mcuboot_sections.ld`, где есть `*(.wifiextrairam .wifiextrairam.*)`).
+GNU ld кладёт её как orphan с `VMA 0x4209dc48` / `LMA 0x000bdc45`: младшие 16 бит
+`0xdc48` vs `0xdc45` **различаются на 3**, что нарушает требование внешнего-flash MMU
+`VMA % 64KB == LMA % 64KB`. MMU мапит по 64 КБ-страницам и «съедает» эти 3 байта →
+XIP-код читается со сдвигом, `entry`-пролог теряется, регистры окна разъезжаются
+(`a2=8` вместо указателя дескриптора `0x3fcadeb0`). В FLAT-сборке секция явно лежит в
+`.flash.text` (выровнена) — поэтому Wi-Fi там работает.
+
+**Фикс** — в `kernel-space.ld` в секцию `.flash.text` добавлены те же Wi-Fi wildcard'ы,
+что и в `mcuboot_sections.ld` (`.wifi0iram`, `.wifiextrairam`, `.wifiorslpiram`,
+`.wifirxiram`, `.wifislpiram`, `.wifislprxiram`), чтобы секции получили 64 КБ-выравнивание
+`VMA/LMA`. Патч `nuttx-esp32s3-ota-linker.patch` перегенерирован.
 
 **Замечания:**
 - Ключ подписи — `/opt/src/ota-keys/mcuboot-ecdsa.pem` (СЕКРЕТ, вне git;
