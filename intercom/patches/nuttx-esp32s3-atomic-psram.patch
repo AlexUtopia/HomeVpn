@@ -1,0 +1,637 @@
+diff --git a/arch/xtensa/Kconfig b/arch/xtensa/Kconfig
+index 318124b9a2..988084df6e 100644
+--- a/arch/xtensa/Kconfig
++++ b/arch/xtensa/Kconfig
+@@ -120,6 +120,7 @@ config ARCH_CHIP_ESP32S3
+ 	select ARCH_VECNOTIRQ
+ 	select ARCH_MINIMAL_VECTORTABLE
+ 	select LIBC_PREVENT_STRING_KERNEL
++	select LIBC_ATOMIC_PSRAM
+ 	select LIBC_ARCH_MEMCPY if BUILD_FLAT
+ 	select LIBC_ARCH_MEMCHR if BUILD_FLAT
+ 	select LIBC_ARCH_MEMCMP if BUILD_FLAT
+diff --git a/boards/xtensa/esp32s3/common/scripts/flat_memory.ld b/boards/xtensa/esp32s3/common/scripts/flat_memory.ld
+index f0093eeeb9..125fd52245 100644
+--- a/boards/xtensa/esp32s3/common/scripts/flat_memory.ld
++++ b/boards/xtensa/esp32s3/common/scripts/flat_memory.ld
+@@ -210,3 +210,10 @@ MEMORY
+ /* Mark the end of the RTC heap (top of the RTC region) */
+ 
+ _ertcheap = ORIGIN(rtc_slow_seg) + LENGTH(rtc_slow_seg);
++
++/* Internal SRAM (DRAM) window: the S32C1I hardware atomic is only valid
++ * here.  Used by the PSRAM-aware atomics (CONFIG_LIBC_ATOMIC_PSRAM) to
++ * decide between the hardware S32C1I and the spinlock fallback. */
++
++__atomic_sram_start = SRAM_DRAM_START;
++__atomic_sram_end   = SRAM_DRAM_END;
+diff --git a/boards/xtensa/esp32s3/esp32s3-devkit/scripts/Make.defs b/boards/xtensa/esp32s3/esp32s3-devkit/scripts/Make.defs
+index 50ac3ee2b6..4245b981f4 100644
+--- a/boards/xtensa/esp32s3/esp32s3-devkit/scripts/Make.defs
++++ b/boards/xtensa/esp32s3/esp32s3-devkit/scripts/Make.defs
+@@ -47,6 +47,14 @@ ifneq ($(CONFIG_DEBUG_NOOPT),y)
+   ARCHOPTIMIZATION += -fno-strength-reduce
+ endif
+ 
++# With CONFIG_LIBC_ATOMIC_PSRAM the compiler must emit calls to the
++# __atomic_* / __sync_* functions (provided by libs/libc/machine/xtensa/
++# arch_atomic_psram.c) instead of inlining S32C1I, which is undefined on
++# PSRAM.  Applied globally: kernel + libc + applications.
++
++ifeq ($(CONFIG_LIBC_ATOMIC_PSRAM),y)
++  ARCHCPUFLAGS += -mdisable-hardware-atomics
++endif
+ 
+ CFLAGS := $(ARCHCFLAGS) $(ARCHOPTIMIZATION) $(ARCHCPUFLAGS) $(ARCHINCLUDES) $(ARCHDEFINES) $(EXTRAFLAGS)
+ CPICFLAGS = $(ARCHPICFLAGS) $(CFLAGS)
+diff --git a/include/nuttx/lib/arch_atomic.h b/include/nuttx/lib/arch_atomic.h
+index 7bd3034661..28d8d75dfa 100644
+--- a/include/nuttx/lib/arch_atomic.h
++++ b/include/nuttx/lib/arch_atomic.h
+@@ -70,6 +70,43 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+ #  define atomic_unlock(flags) up_irq_restore(flags)
+ #endif
+ 
++/* Optional hardware fast-path hooks.  A backend may define these *before*
++ * including this header (or redefine them before expanding
++ * ARCH_ATOMIC_DEFINE) to route the operation to hardware atomics for some
++ * addresses (e.g. internal SRAM) and fall back to atomic_lock()/unlock()
++ * otherwise.  Each hook is a statement; it may `return` from the enclosing
++ * function to provide the result directly.
++ */
++
++#ifndef ARCH_ATOMIC_HW_STORE
++#  define ARCH_ATOMIC_HW_STORE(func, ptr, value, memorder) ((void)0)
++#endif
++#ifndef ARCH_ATOMIC_HW_LOAD
++#  define ARCH_ATOMIC_HW_LOAD(func, ptr, memorder) ((void)0)
++#endif
++#ifndef ARCH_ATOMIC_HW_EXCHANGE
++#  define ARCH_ATOMIC_HW_EXCHANGE(func, ptr, value, memorder) ((void)0)
++#endif
++#ifndef ARCH_ATOMIC_HW_COMPARE_EXCHANGE
++#  define ARCH_ATOMIC_HW_COMPARE_EXCHANGE(func, mem, expect, desired, weak, \
++                                          success, failure) ((void)0)
++#endif
++#ifndef ARCH_ATOMIC_HW_FETCH_OP
++#  define ARCH_ATOMIC_HW_FETCH_OP(func, ptr, value, memorder) ((void)0)
++#endif
++#ifndef ARCH_SYNC_HW_OP_FETCH
++#  define ARCH_SYNC_HW_OP_FETCH(atom, ptr, value) ((void)0)
++#endif
++#ifndef ARCH_SYNC_HW_NAND_FETCH
++#  define ARCH_SYNC_HW_NAND_FETCH(atom, ptr, value) ((void)0)
++#endif
++#ifndef ARCH_SYNC_HW_BOOL_CMP_SWAP
++#  define ARCH_SYNC_HW_BOOL_CMP_SWAP(atom, ptr, oldvalue, newvalue) ((void)0)
++#endif
++#ifndef ARCH_SYNC_HW_VAL_CMP_SWAP
++#  define ARCH_SYNC_HW_VAL_CMP_SWAP(atom, ptr, oldvalue, newvalue) ((void)0)
++#endif
++
+ #undef ARCH_ATOMIC_STORE
+ #undef ARCH_ATOMIC_LOAD
+ #undef ARCH_ATOMIC_EXCHANGE
+@@ -88,6 +125,7 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+   ARCH_ATOMIC_SPECIFIER                                                  \
+   void func(FAR volatile void *ptr, t value, int memorder)               \
+   {                                                                      \
++    ARCH_ATOMIC_HW_STORE(func, ptr, value, memorder);                    \
+     irqstate_t irqstate = atomic_lock();                                 \
+                                                                          \
+     *(FAR t *)ptr = value;                                               \
+@@ -99,6 +137,7 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+   ARCH_ATOMIC_SPECIFIER                                                  \
+   t func(FAR const volatile void *ptr, int memorder)                     \
+   {                                                                      \
++    ARCH_ATOMIC_HW_LOAD(func, ptr, memorder);                            \
+     irqstate_t irqstate = atomic_lock();                                 \
+                                                                          \
+     t ret = *(FAR t *)ptr;                                               \
+@@ -111,6 +150,7 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+   ARCH_ATOMIC_SPECIFIER                                                  \
+   t func(FAR volatile void *ptr, t value, int memorder)                  \
+   {                                                                      \
++    ARCH_ATOMIC_HW_EXCHANGE(func, ptr, value, memorder);                 \
+     irqstate_t irqstate = atomic_lock();                                 \
+     FAR t *tmp = (FAR t *)ptr;                                           \
+                                                                          \
+@@ -126,6 +166,8 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+   bool func(FAR volatile void *mem, FAR volatile void *expect,           \
+             t desired, bool weak, int success, int failure)              \
+   {                                                                      \
++    ARCH_ATOMIC_HW_COMPARE_EXCHANGE(func, mem, expect, desired, weak,    \
++                                    success, failure);                   \
+     bool ret = false;                                                    \
+     irqstate_t irqstate = atomic_lock();                                 \
+     FAR t *tmpmem = (FAR t *)mem;                                        \
+@@ -163,6 +205,7 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+   ARCH_ATOMIC_SPECIFIER                                                  \
+   t func(FAR volatile void *ptr, t value, int memorder)                  \
+   {                                                                      \
++    ARCH_ATOMIC_HW_FETCH_OP(func, ptr, value, memorder);                 \
+     irqstate_t irqstate = atomic_lock();                                 \
+     FAR t *tmp = (FAR t *)ptr;                                           \
+     t ret = *tmp;                                                        \
+@@ -173,6 +216,21 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+     return ret;                                                          \
+   }
+ 
++#define ARCH_ATOMIC_NAND_FETCH(func, t)                                  \
++  ARCH_ATOMIC_SPECIFIER                                                  \
++  t func(FAR volatile void *ptr, t value, int memorder)                  \
++  {                                                                      \
++    ARCH_ATOMIC_HW_FETCH_OP(func, ptr, value, memorder);                 \
++    irqstate_t irqstate = atomic_lock();                                 \
++    FAR t *tmp = (FAR t *)ptr;                                           \
++    t ret = *tmp;                                                        \
++                                                                         \
++    *tmp = ~(*tmp & value);                                              \
++                                                                         \
++    atomic_unlock(irqstate);                                             \
++    return ret;                                                          \
++  }
++
+ #define ARCH_ATOMIC_DEFINE(prefix, t, n)                                 \
+   ARCH_ATOMIC_STORE(prefix ## _store_ ## n, t)                           \
+   ARCH_ATOMIC_LOAD(prefix ## _load_ ## n, t)                             \
+@@ -183,12 +241,14 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+   ARCH_ATOMIC_FETCH_OP(prefix ## _fetch_sub_ ## n, t, -)                 \
+   ARCH_ATOMIC_FETCH_OP(prefix ## _fetch_and_ ## n, t, &)                 \
+   ARCH_ATOMIC_FETCH_OP(prefix ## _fetch_or_ ## n, t, |)                  \
+-  ARCH_ATOMIC_FETCH_OP(prefix ## _fetch_xor_ ## n, t, ^)
++  ARCH_ATOMIC_FETCH_OP(prefix ## _fetch_xor_ ## n, t, ^)                 \
++  ARCH_ATOMIC_NAND_FETCH(prefix ## _fetch_nand_ ## n, t)
+ 
+-#define ARCH_SYNC_OP_FETCH(func, t, op)                                  \
++#define ARCH_SYNC_OP_FETCH(func, t, op, atom)                            \
+   ARCH_ATOMIC_SPECIFIER                                                  \
+   t func(FAR volatile void *ptr, t value)                                \
+   {                                                                      \
++    ARCH_SYNC_HW_OP_FETCH(atom, ptr, value);                             \
+     irqstate_t irqstate = atomic_lock();                                 \
+     FAR t *tmp = (FAR t *)ptr;                                           \
+     t ret;                                                               \
+@@ -200,10 +260,11 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+     return ret;                                                          \
+   }
+ 
+-#define ARCH_SYNC_NAND_FETCH(func, t)                                    \
++#define ARCH_SYNC_NAND_FETCH(func, t, atom)                              \
+   ARCH_ATOMIC_SPECIFIER                                                  \
+   t func(FAR volatile void *ptr, t value)                                \
+   {                                                                      \
++    ARCH_SYNC_HW_NAND_FETCH(atom, ptr, value);                           \
+     irqstate_t irqstate = atomic_lock();                                 \
+     FAR t *tmp = (FAR t *)ptr;                                           \
+     t ret;                                                               \
+@@ -215,10 +276,11 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+     return ret;                                                          \
+   }
+ 
+-#define ARCH_SYNC_BOOL_CMP_SWAP(func, t)                                 \
++#define ARCH_SYNC_BOOL_CMP_SWAP(func, t, atom)                           \
+   ARCH_ATOMIC_SPECIFIER                                                  \
+   bool func(FAR volatile void *ptr, t oldvalue, t newvalue)              \
+   {                                                                      \
++    ARCH_SYNC_HW_BOOL_CMP_SWAP(atom, ptr, oldvalue, newvalue);           \
+     bool ret = false;                                                    \
+     irqstate_t irqstate = atomic_lock();                                 \
+     FAR t *tmp = (FAR t *)ptr;                                           \
+@@ -233,10 +295,11 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+     return ret;                                                          \
+   }
+ 
+-#define ARCH_SYNC_VAL_CMP_SWAP(func, t)                                  \
++#define ARCH_SYNC_VAL_CMP_SWAP(func, t, atom)                            \
+   ARCH_ATOMIC_SPECIFIER                                                  \
+   t func(FAR volatile void *ptr, t oldvalue, t newvalue)                 \
+   {                                                                      \
++    ARCH_SYNC_HW_VAL_CMP_SWAP(atom, ptr, oldvalue, newvalue);            \
+     irqstate_t irqstate = atomic_lock();                                 \
+     FAR t *tmp = (FAR t *)ptr;                                           \
+     t ret = *tmp;                                                        \
+@@ -264,14 +327,22 @@ extern struct hwspinlock_dev_s g_atomic_hwspinlock;
+   }
+ 
+ #define ARCH_SYNC_DEFINE(prefix, t, n)                                   \
+-  ARCH_SYNC_OP_FETCH(prefix ## _add_and_fetch_ ## n, t, +)               \
+-  ARCH_SYNC_OP_FETCH(prefix ## _sub_and_fetch_ ## n, t, -)               \
+-  ARCH_SYNC_OP_FETCH(prefix ## _or_and_fetch_ ## n, t, |)                \
+-  ARCH_SYNC_OP_FETCH(prefix ## _and_and_fetch_ ## n, t, &)               \
+-  ARCH_SYNC_OP_FETCH(prefix ## _xor_and_fetch_ ## n, t, ^)               \
+-  ARCH_SYNC_NAND_FETCH(prefix ## _nand_and_fetch_ ## n, t)               \
+-  ARCH_SYNC_BOOL_CMP_SWAP(prefix ## _bool_compare_and_swap_ ## n, t)     \
+-  ARCH_SYNC_VAL_CMP_SWAP(prefix ## _val_compare_and_swap_ ## n, t)
++  ARCH_SYNC_OP_FETCH(prefix ## _add_and_fetch_ ## n, t, +,               \
++                     __atomic_add_fetch_ ## n)                           \
++  ARCH_SYNC_OP_FETCH(prefix ## _sub_and_fetch_ ## n, t, -,               \
++                     __atomic_sub_fetch_ ## n)                           \
++  ARCH_SYNC_OP_FETCH(prefix ## _or_and_fetch_ ## n, t, |,                \
++                     __atomic_or_fetch_ ## n)                            \
++  ARCH_SYNC_OP_FETCH(prefix ## _and_and_fetch_ ## n, t, &,               \
++                     __atomic_and_fetch_ ## n)                           \
++  ARCH_SYNC_OP_FETCH(prefix ## _xor_and_fetch_ ## n, t, ^,               \
++                     __atomic_xor_fetch_ ## n)                           \
++  ARCH_SYNC_NAND_FETCH(prefix ## _nand_and_fetch_ ## n, t,               \
++                       __atomic_nand_fetch_ ## n)                        \
++  ARCH_SYNC_BOOL_CMP_SWAP(prefix ## _bool_compare_and_swap_ ## n, t,     \
++                          __atomic_compare_exchange_ ## n)               \
++  ARCH_SYNC_VAL_CMP_SWAP(prefix ## _val_compare_and_swap_ ## n, t,       \
++                         __atomic_compare_exchange_ ## n)
+ 
+ #if defined(CONFIG_LIBC_ATOMIC_HWSPINLOCK) || \
+     defined(CONFIG_LIBC_ATOMIC_IRQ)
+diff --git a/libs/libc/machine/Kconfig b/libs/libc/machine/Kconfig
+index 737456bac4..7c53821d0e 100644
+--- a/libs/libc/machine/Kconfig
++++ b/libs/libc/machine/Kconfig
+@@ -70,6 +70,17 @@ config LIBC_ATOMIC_TOOLCHAIN
+ 	---help---
+ 		atomic function from toolchain
+ 
++config LIBC_ATOMIC_PSRAM
++	bool
++	default n
++	---help---
++		Provide __atomic_*/__sync_* with an SRAM/PSRAM runtime dispatch.
++		Required on targets (e.g. ESP32-S3) whose S32C1I hardware atomic
++		instruction is undefined on external PSRAM, which backs the user heap.
++		SRAM pointers use the hardware S32C1I; PSRAM pointers fall back to a
++		spinlock critical section.  The kernel and applications must also be
++		compiled with -mdisable-hardware-atomics (see the board Make.defs).
++
+ config ARCH_LOWPUTC
+ 	bool "Low-level console output"
+ 	default y
+diff --git a/libs/libc/machine/Make.defs b/libs/libc/machine/Make.defs
+index 10d54c4e75..7c907fb546 100644
+--- a/libs/libc/machine/Make.defs
++++ b/libs/libc/machine/Make.defs
+@@ -22,7 +22,10 @@
+ 
+ CSRCS += arch_atomic.c
+ 
+-ifeq ($(CONFIG_LIBC_ATOMIC_IRQ)$(CONFIG_LIBC_ATOMIC_HWSPINLOCK),)
++ifeq ($(CONFIG_LIBC_ATOMIC_PSRAM),y)
++  # arch_atomic_psram.c (xtensa) replaces arch_atomic_spinlock.c: it provides
++  # __atomic_* / __sync_* for all sizes with an SRAM/PSRAM dispatch.
++else ifeq ($(CONFIG_LIBC_ATOMIC_IRQ)$(CONFIG_LIBC_ATOMIC_HWSPINLOCK),)
+   CSRCS += arch_atomic_spinlock.c
+ endif
+ 
+diff --git a/libs/libc/machine/xtensa/Make.defs b/libs/libc/machine/xtensa/Make.defs
+index 0130b2769d..4dddfdfbf7 100644
+--- a/libs/libc/machine/xtensa/Make.defs
++++ b/libs/libc/machine/xtensa/Make.defs
+@@ -100,6 +100,14 @@ ifeq ($(CONFIG_PROFILE_NONE),)
+ CSRCS += arch_mcount.c
+ endif
+ 
++ifeq ($(CONFIG_LIBC_ATOMIC_PSRAM),y)
++CSRCS += arch_atomic_psram.c
++# The provider must NOT be built with -mdisable-hardware-atomics: its SRAM
++# fast path relies on the compiler's __atomic_* builtins inlining S32C1I with
++# the correct memory-order barriers (see arch_atomic_psram.c).
++machine/xtensa/arch_atomic_psram.c_CFLAGS += -mno-disable-hardware-atomics
++endif
++
+ DEPPATH += --dep-path machine/xtensa
+ VPATH += :machine/xtensa
+ 
+diff --git a/libs/libc/machine/xtensa/arch_atomic_psram.c b/libs/libc/machine/xtensa/arch_atomic_psram.c
+new file mode 100644
+index 0000000000..0bc836e9f5
+--- /dev/null
++++ b/libs/libc/machine/xtensa/arch_atomic_psram.c
+@@ -0,0 +1,315 @@
++/****************************************************************************
++ * libs/libc/machine/xtensa/arch_atomic_psram.c
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.  The
++ * ASF licenses this file to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance with the
++ * License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ *
++ ****************************************************************************/
++
++/****************************************************************************
++ * PSRAM-aware __atomic_* / __sync_* (GCC libatomic ABI) for ESP32-S3.
++ *
++ * The Xtensa S32C1I hardware atomic is undefined behaviour when the target
++ * address is in external PSRAM, but the ESP32-S3 user heap lives there
++ * (CONFIG_ESP32S3_SPIRAM_USER_HEAP).  This backend reuses the generic
++ * arch_atomic.h machinery (ARCH_ATOMIC_DEFINE / ARCH_SYNC_DEFINE) plus the
++ * SMP-safe spinlock critical section from arch_atomic_spinlock.c, and adds
++ * exactly one thing: a runtime SRAM/PSRAM dispatch via the ARCH_ATOMIC_HW_*
++ * hooks:
++ *
++ *   - pointer in internal SRAM -> compiler __atomic_* builtin (this file is
++ *     compiled with -mno-disable-hardware-atomics, so the builtin inlines
++ *     S32C1I with the exact memory-order barriers GCC emits);
++ *   - pointer in PSRAM        -> spinlock critical section.
++ *
++ * 8-byte operations always take the critical section: Xtensa has no 64-bit
++ * atomic, so the __atomic_*_8 builtin would emit a call (recursion) instead
++ * of inlining.  They are generated before the hooks are installed, i.e. with
++ * the no-op hooks, so they never take the hardware fast path.
++ *
++ * The legacy __sync_* ABI is generated by ARCH_SYNC_DEFINE and routed the
++ * same way via the ARCH_SYNC_HW_* hooks: SRAM -> __atomic_*_fetch builtin
++ * (seq_cst, inlines S32C1I, returns the NEW value), PSRAM -> spinlock
++ * critical section.  __sync_* cannot simply wrap __atomic_* because the
++ * __atomic_* name is a builtin and would inline S32C1I, bypassing the
++ * dispatch; the hook mechanism is the shared way to inject the SRAM check.
++ *
++ * The SRAM bounds come from the linker script (__atomic_sram_start/end) and
++ * the spinlock is pinned to internal SRAM via the .dram1.atomic section, so
++ * its own S32C1I is valid and the dispatch never recurses.
++ ****************************************************************************/
++
++#include <nuttx/config.h>
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <sched.h>
++
++#include <nuttx/irq.h>
++#include <nuttx/spinlock.h>
++
++/****************************************************************************
++ * Private Data
++ ****************************************************************************/
++
++/* Internal SRAM data window, exported by the linker script. */
++
++extern const uint8_t __atomic_sram_start[];
++extern const uint8_t __atomic_sram_end[];
++
++/****************************************************************************
++ * SRAM range check
++ ****************************************************************************/
++
++static inline bool atomic_in_sram(const volatile void *p)
++{
++  uintptr_t a = (uintptr_t)p;
++
++  return a >= (uintptr_t)&__atomic_sram_start[0] &&
++         a <  (uintptr_t)&__atomic_sram_end[0];
++}
++
++/****************************************************************************
++ * Generic machinery (ARCH_ATOMIC_DEFINE / ARCH_SYNC_DEFINE) and the
++ * ARCH_ATOMIC_HW_* hook defaults (no-op).
++ ****************************************************************************/
++
++#include <nuttx/lib/arch_atomic.h>
++
++/* Compile-time tripwires:
++ *  - 1/2/4-byte must be lock-free so the __atomic_* builtins inline S32C1I
++ *    (and the hooks' `return func(...)` never becomes a call / recursion).
++ *    This fails if the file is accidentally built with
++ *    -mdisable-hardware-atomics.
++ *  - the hook targets (sizes 1/2/4) must be genuine GCC builtins.
++ *  - __atomic_flags_test_and_set_N (N = 1/2/4/8) are NuttX-only names: we
++ *    define them as weak spinlock functions, so they must NOT be builtins
++ *    (otherwise a call would inline and bypass the dispatch).
++ */
++
++_Static_assert(__atomic_always_lock_free(1, 0) &&
++               __atomic_always_lock_free(2, 0) &&
++               __atomic_always_lock_free(4, 0),
++               "arch_atomic_psram.c must be built WITHOUT "
++               "-mdisable-hardware-atomics");
++
++#if !__has_builtin(__atomic_store_1) || !__has_builtin(__atomic_store_2) || \
++    !__has_builtin(__atomic_store_4) || \
++    !__has_builtin(__atomic_load_1) || !__has_builtin(__atomic_load_2) || \
++    !__has_builtin(__atomic_load_4) || \
++    !__has_builtin(__atomic_exchange_1) || !__has_builtin(__atomic_exchange_2) || \
++    !__has_builtin(__atomic_exchange_4) || \
++    !__has_builtin(__atomic_compare_exchange_1) || \
++    !__has_builtin(__atomic_compare_exchange_2) || \
++    !__has_builtin(__atomic_compare_exchange_4) || \
++    !__has_builtin(__atomic_fetch_add_1) || !__has_builtin(__atomic_fetch_add_2) || \
++    !__has_builtin(__atomic_fetch_add_4) || \
++    !__has_builtin(__atomic_fetch_nand_1) || !__has_builtin(__atomic_fetch_nand_2) || \
++    !__has_builtin(__atomic_fetch_nand_4)
++#  error "arch_atomic_psram.c requires the __atomic_* builtins (sizes 1/2/4)"
++#endif
++
++/* The __sync_* SRAM fast path uses the NEW-value size-suffixed builtins
++ * (__atomic_add_fetch_N & co).  They must be genuine GCC builtins too. */
++
++#if !__has_builtin(__atomic_add_fetch_1) || !__has_builtin(__atomic_add_fetch_2) || \
++    !__has_builtin(__atomic_add_fetch_4) || \
++    !__has_builtin(__atomic_sub_fetch_1) || !__has_builtin(__atomic_sub_fetch_2) || \
++    !__has_builtin(__atomic_sub_fetch_4) || \
++    !__has_builtin(__atomic_and_fetch_1) || !__has_builtin(__atomic_and_fetch_2) || \
++    !__has_builtin(__atomic_and_fetch_4) || \
++    !__has_builtin(__atomic_or_fetch_1) || !__has_builtin(__atomic_or_fetch_2) || \
++    !__has_builtin(__atomic_or_fetch_4) || \
++    !__has_builtin(__atomic_xor_fetch_1) || !__has_builtin(__atomic_xor_fetch_2) || \
++    !__has_builtin(__atomic_xor_fetch_4) || \
++    !__has_builtin(__atomic_nand_fetch_1) || !__has_builtin(__atomic_nand_fetch_2) || \
++    !__has_builtin(__atomic_nand_fetch_4)
++#  error "arch_atomic_psram.c requires the __atomic_*_fetch builtins (sizes 1/2/4)"
++#endif
++
++#if __has_builtin(__atomic_flags_test_and_set_1) || \
++    __has_builtin(__atomic_flags_test_and_set_2) || \
++    __has_builtin(__atomic_flags_test_and_set_4) || \
++    __has_builtin(__atomic_flags_test_and_set_8)
++#  error "__atomic_flags_test_and_set_N must NOT be a builtin (N = 1/2/4/8)"
++#endif
++
++/* The __atomic_* symbols must be non-static (weak) so the compiler's calls
++ * link against them. */
++
++#undef ARCH_ATOMIC_SPECIFIER
++#define ARCH_ATOMIC_SPECIFIER weak_function
++
++/****************************************************************************
++ * Critical section (mirrors arch_atomic_spinlock.c): SMP-safe spinlock
++ * combined with preemption (user) / IRQ (kernel) disable.
++ ****************************************************************************/
++
++static spinlock_t g_atomic_spinlock
++  __attribute__((section(".dram1.atomic"))) = SP_UNLOCKED;
++
++#undef atomic_lock
++#undef atomic_unlock
++
++#if !defined(CONFIG_BUILD_FLAT) && !defined(__KERNEL__)
++
++static inline irqstate_t atomic_lock_sched(void)
++{
++  sched_lock();
++  while (!spin_trylock_notrace(&g_atomic_spinlock))
++    {
++    }
++
++  return 0;
++}
++
++static inline void atomic_unlock_sched(irqstate_t flags)
++{
++  (void)flags;
++  spin_unlock_notrace(&g_atomic_spinlock);
++  sched_unlock();
++}
++
++#  define atomic_lock()    atomic_lock_sched()
++#  define atomic_unlock(f) atomic_unlock_sched(f)
++
++#else
++
++#  define atomic_lock()    spin_lock_irqsave_notrace(&g_atomic_spinlock)
++#  define atomic_unlock(f) spin_unlock_irqrestore_notrace(&g_atomic_spinlock, (f))
++
++#endif
++
++/****************************************************************************
++ * 8-byte __atomic_* : generated BEFORE the hooks are installed, so the no-op
++ * hooks keep them in the critical section only (no 64-bit S32C1I).
++ ****************************************************************************/
++
++ARCH_ATOMIC_DEFINE(__atomic, uint64_t, 8)
++
++/****************************************************************************
++ * SRAM/PSRAM dispatch hooks: SRAM -> builtin, PSRAM -> atomic_lock().
++ ****************************************************************************/
++
++#undef ARCH_ATOMIC_HW_STORE
++#define ARCH_ATOMIC_HW_STORE(func, ptr, value, memorder)                   \
++  do { if (atomic_in_sram(ptr)) { func(ptr, value, memorder); return; } }  \
++  while (0)
++
++#undef ARCH_ATOMIC_HW_LOAD
++#define ARCH_ATOMIC_HW_LOAD(func, ptr, memorder)                           \
++  do { if (atomic_in_sram(ptr)) return func(ptr, memorder); } while (0)
++
++#undef ARCH_ATOMIC_HW_EXCHANGE
++#define ARCH_ATOMIC_HW_EXCHANGE(func, ptr, value, memorder)                \
++  do { if (atomic_in_sram(ptr)) return func(ptr, value, memorder); }       \
++  while (0)
++
++#undef ARCH_ATOMIC_HW_COMPARE_EXCHANGE
++#define ARCH_ATOMIC_HW_COMPARE_EXCHANGE(func, mem, expect, desired, weak,  \
++                                        success, failure)                  \
++  do { if (atomic_in_sram(mem))                                            \
++       return func(mem, (FAR void *)expect, desired, weak, success,        \
++                   failure); } while (0)
++
++#undef ARCH_ATOMIC_HW_FETCH_OP
++#define ARCH_ATOMIC_HW_FETCH_OP(func, ptr, value, memorder)                \
++  do { if (atomic_in_sram(ptr)) return func(ptr, value, memorder); }       \
++  while (0)
++
++/****************************************************************************
++ * 1/2/4-byte __atomic_* : generated with the dispatch hooks installed.
++ ****************************************************************************/
++
++ARCH_ATOMIC_DEFINE(__atomic, uint8_t, 1)
++ARCH_ATOMIC_DEFINE(__atomic, uint16_t, 2)
++ARCH_ATOMIC_DEFINE(__atomic, uint32_t, 4)
++
++/****************************************************************************
++ * atomic_flag helpers (GCC ABI, no size suffix): operate on a byte, so they
++ * are not generated by ARCH_ATOMIC_DEFINE.
++ *
++ *  - __atomic_clear = plain byte store via the __atomic_store_1 builtin (a
++ *    store, not an RMW, so no S32C1I is involved and it is safe on PSRAM).
++ *  - __atomic_test_and_set = RMW, so reuse the weak spinlock function
++ *    __atomic_flags_test_and_set_1 (NOT the __atomic_exchange_1 builtin,
++ *    which would inline S32C1I and be UB on PSRAM).
++ ****************************************************************************/
++
++bool __atomic_test_and_set(volatile void *p, int mo)
++{
++  return __atomic_flags_test_and_set_1(p, mo) != 0;
++}
++
++void __atomic_clear(volatile void *p, int mo)
++{
++  __atomic_store_1(p, 0, mo);
++}
++
++/****************************************************************************
++ * 8-byte __sync_* : generated BEFORE the hooks are installed, so the no-op
++ * hooks keep them in the critical section only (no 64-bit S32C1I).
++ ****************************************************************************/
++
++ARCH_SYNC_DEFINE(__sync, uint64_t, 8)
++
++/****************************************************************************
++ * SRAM/PSRAM dispatch hooks: SRAM -> __atomic_*_fetch builtin (inlines
++ * S32C1I, returns NEW value), PSRAM -> atomic_lock().
++ ****************************************************************************/
++
++#undef ARCH_SYNC_HW_OP_FETCH
++#define ARCH_SYNC_HW_OP_FETCH(atom, ptr, value)                          \
++  do { if (atomic_in_sram(ptr))                                          \
++       return atom(ptr, value, __ATOMIC_SEQ_CST); } while (0)
++
++#undef ARCH_SYNC_HW_NAND_FETCH
++#define ARCH_SYNC_HW_NAND_FETCH(atom, ptr, value)                        \
++  do { if (atomic_in_sram(ptr))                                          \
++       return atom(ptr, value, __ATOMIC_SEQ_CST); } while (0)
++
++#undef ARCH_SYNC_HW_BOOL_CMP_SWAP
++#define ARCH_SYNC_HW_BOOL_CMP_SWAP(atom, ptr, oldvalue, newvalue)        \
++  do { if (atomic_in_sram(ptr))                                          \
++       {                                                                 \
++         __typeof__(oldvalue) expected_ = (oldvalue);                    \
++         return atom(ptr, &expected_, (__typeof__(oldvalue))(newvalue),  \
++                     0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);             \
++       } } while (0)
++
++#undef ARCH_SYNC_HW_VAL_CMP_SWAP
++#define ARCH_SYNC_HW_VAL_CMP_SWAP(atom, ptr, oldvalue, newvalue)         \
++  do { if (atomic_in_sram(ptr))                                          \
++       {                                                                 \
++         __typeof__(oldvalue) expected_ = (oldvalue);                    \
++         atom(ptr, &expected_, (__typeof__(oldvalue))(newvalue),         \
++              0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);                    \
++         return expected_;                                               \
++       } } while (0)
++
++/****************************************************************************
++ * 1/2/4-byte __sync_* : generated with the dispatch hooks installed.
++ ****************************************************************************/
++
++ARCH_SYNC_DEFINE(__sync, uint8_t, 1)
++ARCH_SYNC_DEFINE(__sync, uint16_t, 2)
++ARCH_SYNC_DEFINE(__sync, uint32_t, 4)
++
++void __sync_synchronize(void)
++{
++  __atomic_thread_fence(__ATOMIC_SEQ_CST);
++}
+diff --git a/boards/xtensa/esp32s3/common/scripts/protected_memory.ld b/boards/xtensa/esp32s3/common/scripts/protected_memory.ld
+--- a/boards/xtensa/esp32s3/common/scripts/protected_memory.ld
++++ b/boards/xtensa/esp32s3/common/scripts/protected_memory.ld
+@@ -174,3 +174,11 @@ MEMORY
+   rtc_slow_seg(RW)  :    org = 0x50000000 + CONFIG_ESP32S3_ULP_COPROC_RESERVE_MEM,
+                          len = 0x2000 - CONFIG_ESP32S3_ULP_COPROC_RESERVE_MEM
+ }
++
++/* Internal SRAM (DRAM) window: the S32C1I hardware atomic is only valid
++ * here (KDRAM + UDRAM).  Used by the PSRAM-aware atomics
++ * (CONFIG_LIBC_ATOMIC_PSRAM) to decide between the hardware S32C1I and the
++ * spinlock fallback. */
++
++__atomic_sram_start = SRAM_DRAM_START;
++__atomic_sram_end   = SRAM_DRAM_END;

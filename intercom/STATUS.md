@@ -1291,3 +1291,166 @@ BLE и т.п.), добавлен скрипт `intercom/scripts/check-map-alignm
 - **Переезд `/data` (storage MTD):** Simple Boot держал `/data` на `0x200000`,
   что при OTA попадает внутрь primary-слота (затёрло бы креды Wi-Fi/SSH). В
   `esp32s3-ota.frag` `STORAGE_MTD_OFFSET` перенесён на `0x860000`.
+
+## 18. Атомики в PSRAM: `S32C1I` UB → PSRAM-aware `__atomic_*` (2026-12-27)
+
+### Проблема
+
+В PROTECTED user-heap лежит в PSRAM (`CONFIG_ESP32S3_SPIRAM_USER_HEAP=y`), а
+`std::atomic` / `_Atomic` / NuttX-`atomic_*` компилируются в инлайн `S32C1I`
+(аппаратная атомарная инструкция Xtensa), которая на PSRAM — **undefined
+behaviour**. boost::asio (`scheduler::outstanding_work_` = `std::atomic<long>`)
+аллоцирует счётчики в PSRAM → латентный риск (на 1 ядре «повезло»). ESP32-S3
+в NuttX сидит на `LIBC_ATOMIC_TOOLCHAIN` (голый `S32C1I`), в отличие от
+ESP32-S2/ESP32, которым дали `LIBC_ATOMIC_IRQ`.
+
+### Решение
+
+Новый режим `CONFIG_LIBC_ATOMIC_PSRAM` + провайдер
+`libs/libc/machine/xtensa/arch_atomic_psram.c`, построенный по принципу
+`arch_atomic_spinlock.c`: берёт **машинку `ARCH_ATOMIC_DEFINE`/`ARCH_SYNC_DEFINE`**
+из `arch_atomic.h`, **спинлок-лок `atomic_lock`/`atomic_unlock`** (SMP-safe, как у
+`arch_atomic_spinlock.c`), и добавляет **только** маршрутизацию SRAM/PSRAM через
+новые no-op-хуки `ARCH_ATOMIC_HW_*` (вставлены в `arch_atomic.h`; для остальных
+архитектур — ноль изменений поведения). Рантайм-диспетчер `atomic_in_sram()`
+(границы из линкер-скрипта): **SRAM → builtin `__atomic_*`** (провайдер собран с
+per-file `-mno-disable-hardware-atomics`, поэтому builtin инлайнит `S32C1I` с
+правильными `memory_order`-барьерами), **PSRAM → спинлок-критическая секция**.
+Флаг `-mdisable-hardware-atomics` — глобально (ядро + libc + apps). Спинлок
+`g_atomic_spinlock` в секции `.dram1.atomic` → KDRAM/UDRAM (внутр. SRAM) —
+требование корректности: `in_sram(спинлок)=true` разрывает рекурсию.
+
+### Матрица (build/домен × память × SMP)
+
+**1/2/4-байтные атомики:**
+
+| Build | Домен | SRAM | PSRAM, SMP=off | PSRAM, SMP=on |
+|---|---|---|---|---|
+| FLAT | kernel | `S32C1I` | `up_irq_save()` | `spin_lock_irqsave()` |
+| PROTECTED | kernel | `S32C1I` | `up_irq_save()` | `spin_lock_irqsave()` |
+| PROTECTED | user | `S32C1I` | `sched_lock()` | `sched_lock()` + спинлок |
+| KERNEL | kernel | `S32C1I` | `up_irq_save()` | `spin_lock_irqsave()` |
+| KERNEL | user | `S32C1I` | `sched_lock()` | `sched_lock()` + спинлок |
+
+**8-байтные (всегда критическая секция — 64-битного `S32C1I` нет):**
+
+| Build | Домен | SMP=off | SMP=on |
+|---|---|---|---|
+| FLAT / PROTECTED / KERNEL | kernel | `up_irq_save()` | `spin_lock_irqsave()` |
+| PROTECTED / KERNEL | user | `sched_lock()` | `sched_lock()` + спинлок |
+
+**Примитивы:** `S32C1I` — аппаратный CAS (только внутр. SRAM); `up_irq_save()`
+— запрет IRQ на этом ядре (single-core); `spin_lock_irqsave()` — спинлок+IRQ
+(SMP-safe); `sched_lock()` — запрет вытеснения (single-core user);
+`sched_lock()`+спинлок — SMP-safe user.
+
+### Ключевые решения
+
+- **Провайдер в libc** (`libs/libc/machine/xtensa/`, собирается в `libkc.a` и
+  `libc.a`) — покрывает и ядро, и user; `atomic_*` (NuttX API) в TOOLCHAIN-режиме
+  это `#define` на `__atomic_*` (`compiler.h`), поэтому `__atomic_*` закрывает
+  сразу NuttX-`atomic_*`, C `_Atomic` и C++ `std::atomic`.
+- **Границы SRAM из линкер-скрипта** (`__atomic_sram_start/end` = `SRAM_DRAM_START`/
+  `SRAM_DRAM_END`, экспортируются в `flat_memory.ld` и `protected_memory.ld`),
+  а не хардкод — линкер сам учитывает Simple Boot/MCUboot-различия `SRAM_DRAM_END`.
+- **Критическая секция — спинлок** (копипаста `atomic_lock`/`atomic_unlock` из
+  `arch_atomic_spinlock.c`, SMP-safe), не single-core `sched_lock`/`up_irq_save`:
+  SMP для атомиков готов сразу.
+- **Функции генерятся машинкой**: `ARCH_ATOMIC_DEFINE` (1/2/4/8 — store/load/
+  exchange/cas/fetch_add/sub/and/or/xor/nand) и `ARCH_SYNC_DEFINE` (`__sync_*`),
+  как в `arch_atomic_spinlock.c`; маршрутизация — через no-op-хуки
+  `ARCH_ATOMIC_HW_*` (5 шт, по умолчанию `((void)0)`). Для nand в `arch_atomic.h`
+  добавлен `ARCH_ATOMIC_NAND_FETCH` (симметрично `ARCH_SYNC_NAND_FETCH`).
+  NEW-варианты (`add_fetch`/`nand_fetch`) **не** генерим — GCC их не эмитит:
+  `__atomic_add_fetch` сводится к `fetch_add + add`, `__atomic_nand_fetch` — к
+  `fetch_nand` (проверено эмпирически). 8-байтные генерируются **до** установки
+  хуков → всегда спинлок (64-битного `S32C1I` нет, builtin бы рекурсил).
+- **`__sync_*` — роутится тем же механизмом, что и `__atomic_*`** (хуки
+  `ARCH_SYNC_HW_*`), а не обёртками над `__atomic_*`: обёртка
+  `__sync_fetch_and_add = __atomic_fetch_add` инлайнит builtin `S32C1I`
+  **в обход диспетчера** (UB на PSRAM) — поэтому только хук-диспетчер, где
+  SRAM-ветка **намеренно** зовёт size-suffixed NEW-value builtin
+  (`__atomic_add_fetch_N` и т.п., инлайнит `S32C1I`, возврат NEW) с
+  `__ATOMIC_SEQ_CST`, а PSRAM — спинлок-фолбэк из `ARCH_SYNC_*`. Для этого в
+  `arch_atomic.h` добавлены 4 no-op хука `ARCH_SYNC_HW_*` + параметр `atom` в
+  `ARCH_SYNC_OP_FETCH`/`NAND_FETCH`/`BOOL_CMP_SWAP`/`VAL_CMP_SWAP`. 8-байтные
+  `__sync_*` — до хуков → всегда спинлок (как и 8-байтные `__atomic_*`).
+  Соответствие семантик: `__sync_add_and_fetch`(NEW)→`__atomic_add_fetch_N`(NEW),
+  `nand_and_fetch`→`nand_fetch_N`, `bool_compare_and_swap`→
+  `__atomic_compare_exchange_N`(bool), `val_compare_and_swap`→то же + вернуть
+  `expected_` (значение «до»).
+- **Компилтайм-стражи** (три уровня, в `arch_atomic_psram.c`):
+  1. `_Static_assert(__atomic_always_lock_free(1/2/4,0))` — ловит сборку с
+     `-mdisable-hardware-atomics` (иначе builtin в SRAM-ветке стал бы вызовом).
+  2. Позитивный `#if !__has_builtin(__atomic_*_1/2/4)` (store/load/exchange/
+     compare_exchange/fetch_add/fetch_nand + NEW-value `add/sub/and/or/xor/nand_fetch`
+     для `__sync_*`-хуков) — имена в хуках — реальные builtin'ы.
+  3. Негативный `#if __has_builtin(__atomic_flags_test_and_set_1)` — это NuttX-имя,
+     мы зовём его как weak-спинлок-функцию, builtin'ом быть **не** должно (иначе
+     вызов бы инлайнился в обход диспетчера). Поэтому хук
+     `ARCH_ATOMIC_HW_FLAGS_TEST_AND_SET` убран, `__atomic_flags_test_and_set_N`
+     остаётся spinlock-only, без рекурсии.
+- **`atomic_flag` (байт, без суффикса размера) — без ручных диспетчеров**:
+  `__atomic_clear(p,mo) = __atomic_store_1(p,0,mo)` (store, а не RMW → без
+  `S32C1I`, безопасен на PSRAM); `__atomic_test_and_set(p,mo) =
+  __atomic_flags_test_and_set_1(p,mo) != 0` (RMW → берём weak-спинлок-функцию,
+  а НЕ builtin `__atomic_exchange_1`, который инлайнит `S32C1I` → UB на PSRAM).
+  Ручным остаётся только `__sync_synchronize`.
+- **`arch_atomic_psram.c` заменяет `arch_atomic_spinlock.c`** (иначе дубли
+  `__atomic_*_1/2/8`).
+- **Провайдер собирается без флага**: per-file `-mno-disable-hardware-atomics`
+  (идёт после глобального `-mdisable-hardware-atomics` и перебивает его), иначе
+  builtin в SRAM-ветке стал бы вызовом → рекурсия. Поэтому SRAM-ветка — builtin
+  `__atomic_*` (НЕ рукописный `S32C1I`/`memw`), а `memory_order` генерит сам GCC.
+- **Аппаратного спинлока у ESP32-S3 нет** (проверено: нет `spinlock_reg.h`,
+  ESP-IDF крутит `spinlock_t` на `S32C1I`).
+
+### Эмпирически установлено (тулчейн GCC 14.2.0)
+
+`-mdisable-hardware-atomics` превращает в вызовы `__atomic_*` **только RMW**
+(`fetch_add/sub/and/or/xor/nand`, `exchange`, `compare_exchange`, `test_and_set`)
+для всех размеров 1/2/4/8, а также `load_8`/`store_8`. `load/store` 1/2/4 GCC
+инлайнит (обычный load/store, на PSRAM безопасен), `add_fetch` сводит к
+`fetch_add + add`. `is_lock_free()` для 1/2/4 становится `false` (флаг честно
+говорит компилятору «не lock-free») — для boost::asio неважно.
+
+### Файлы
+
+- `libs/libc/machine/xtensa/arch_atomic_psram.c` — провайдер (новый).
+- `include/nuttx/lib/arch_atomic.h` — no-op-хуки `ARCH_ATOMIC_HW_*` (5 шт) +
+  `ARCH_SYNC_HW_*` (4 шт) + `ARCH_ATOMIC_NAND_FETCH` + параметр `atom` в
+  `ARCH_SYNC_*`.
+- `libs/libc/machine/Kconfig` — `config LIBC_ATOMIC_PSRAM`.
+- `arch/xtensa/Kconfig` — `select LIBC_ATOMIC_PSRAM` в `ARCH_CHIP_ESP32S3`.
+- `libs/libc/machine/Make.defs` + `libs/libc/machine/xtensa/Make.defs` — подмена
+  + per-file `machine/xtensa/arch_atomic_psram.c_CFLAGS += -mno-disable-hardware-atomics`.
+- `boards/.../common/scripts/flat_memory.ld` + `protected_memory.ld` — `__atomic_sram_start/end`.
+- `boards/.../esp32s3-devkit/scripts/Make.defs` — `ARCHCPUFLAGS += -mdisable-hardware-atomics`.
+- Патч: `patches/nuttx-esp32s3-atomic-psram.patch`.
+
+### Проверка (сборка ✅)
+
+- `CONFIG_LIBC_ATOMIC_PSRAM=y` + `CONFIG_LIBC_ATOMIC_TOOLCHAIN=y` (оба).
+- `__atomic_*` — сильные символы в `libkc.a` и `libc.a`; undefined в `nuttx_user.elf` нет.
+- `__atomic_sram_start=0x3fc88000`, `__atomic_sram_end=0x3fcdc700` (в kernel и user map).
+- `arch_atomic_psram.o` без undefined `__atomic_*` (builtin инлайнится, per-file
+  флаг сработал). Дизассемблер `__atomic_load_4`: SRAM → `memw; l32i; memw`
+  (seq_cst, как у GCC); PSRAM → `rsil 3` (IRQ-disable) + load. Корректно для
+  single-core.
+- `g_atomic_spinlock` выкинут линкером (single-core `CONFIG_SPINLOCK=n` → критическая
+  секция = `up_irq_save`/`sched_lock`); при SMP появится в `.dram1.atomic` → SRAM.
+- **Железо ✅**: плата грузится, Wi-Fi поднят (`192.168.0.157`), `intercom` стартует
+  и слушает `:9000` (boost::asio-атомики в PSRAM работают). Эхо-тест с хоста не
+  выполнен — хост в сети `10.166.51.x`, плата в `192.168.0.x`.
+- **`/data/wapi.conf`** записан (автоподключение Wi-Fi): `wapi reconnect` требует
+  поле `bssid`; корректный JSON генерится сам — `wapi save_config wlan0` после
+  ручного подключения.
+
+### Ограничения / следующие шаги
+
+- `is_lock_free()` формально `false` → атомик не signal-safe (спинлок); для
+  intercom сигналы на атомиках не используются.
+- `sched_lock()` в user — syscall (лёгкий оверхед на каждый PSRAM-атомик).
+- **SMP — отдельная задача** (не проверять сейчас): вся ОС запускается на CPU0,
+  CPU1 выделяется под DSP-подобный поток (математика). Тогда критическая секция
+  переключится на спинлок автоматически (см. матрицу выше).
