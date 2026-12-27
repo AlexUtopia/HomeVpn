@@ -1454,3 +1454,66 @@ per-file `-mno-disable-hardware-atomics`, поэтому builtin инлайни�
 - **SMP — отдельная задача** (не проверять сейчас): вся ОС запускается на CPU0,
   CPU1 выделяется под DSP-подобный поток (математика). Тогда критическая секция
   переключится на спинлок автоматически (см. матрицу выше).
+
+## 19. SMP: включение + прибивка к CPU0 (2026-12-27)
+
+### Цель
+
+Включить SMP (`CONFIG_SMP=y`, `CONFIG_NCPUS=2`), прибить **все** потоки (ОС +
+nuttx-apps) к CPU0, CPU1 оставить свободным под ЦОС/intercom (следующий шаг).
+
+### Конфигурация
+
+- `configs/esp32s3-smp.frag` (добавлен в `NUTTX_CONFIG_FRAGMENT` в
+  `build-nuttx-esp32s3.sh`):
+  ```
+  CONFIG_SMP=y
+  CONFIG_NCPUS=2
+  CONFIG_SMP_DEFAULT_CPUSET=0x1
+  ```
+  `CONFIG_SPINLOCK`/`CONFIG_IRQCOUNT` тянутся автоматически (`select`).
+- Прибивка к CPU0 — **одной опцией** `CONFIG_SMP_DEFAULT_CPUSET=0x1`: affinity
+  idle-тасков = только CPU0, все задачи наследуют его (родитель всех задач —
+  idle-таск, `nx_start.c`/`task_setup.c`). CPU1 остаётся с собственным
+  `CPU_LOCKED` idle-таском.
+
+### ✅ КОРЕНЬ 1: `g_startup_fn[1]` = мусор (JTAG + OpenOCD + GDB)
+
+- Симптом: CPU1 fault-loop `EXCCAUSE=20 (FETCH_CACHE_ATTRIBUTE) PC=0x03020100`.
+- JTAG-дамп исключительного фрейма: `A0=xtensa_appcpu_start`, `A8=sys_startup_fn`,
+  `A9=g_startup_fn`; по `mdw 0x3c0c2ec8` — `g_startup_fn[1] = 0x03020100`
+  (линкер-заливка `00010203…` вместо `start_cpu_other_cores`).
+- Причина: `esp-hal-3rdparty/startup.o` собран в **single-core** (устаревший
+  объект не пересобрался при включении `CONFIG_SMP`; логика в `sdkconfig.h`
+  корректна — `#ifdef CONFIG_SMP` → dual-core, но make не отследил `config.h`).
+- Фикс: чистая пересборка (`make distclean` в build-скрипте). `start_cpu_other_cores`
+  скомпилирован, `g_startup_fn[1]` корректен.
+
+### ✅ КОРЕНЬ 2: idle-стек вторичных CPU (патч)
+
+- `up_initial_state()` для idle-таска ставил `stack_alloc_ptr = g_idlestack`
+  (единый статический стек CPU0) для **всех** ядер. CPU1 получал чужой стек.
+- Фикс (`nuttx-esp32s3-smp-idlestack.patch`): `g_idlestack` только для `tcb->cpu==0`,
+  вторичные CPU сохраняют стек из `up_cpu_idlestack()` (как arm64/riscv).
+
+### Проверка
+
+- Сборка SMP+PROTECTED ✅ (комбинация без референса в дереве).
+- JTAG: CPU1 стабильно в `up_idle` (idle-цикл), fault исчез.
+
+### 🔴 Осталось: шторм прерываний на CPU0 (консоль молчит)
+
+- CPU0 непрерывно в `_xtensa_level1_handler` → `xtensa_int_decode`; GDB:
+  `a2=6` (`XTENSA_IRQ_DEMUX`), `interrupt=0x19040`, `intenable=0x2332e`.
+- Какой-то периферийный IRQ (через interrupt-matrix → DEMUX) включён, но не
+  гасится → шторм → основной цикл CPU0 (и консоль UART0) голодает.
+- Гипотеза: esp_timer/SYSTIMER или Wi-Fi ISR под SMP (`CONFIG_ESP_TIMER_ISR_AFFINITY_CPU0`).
+- Инструментация `ets_printf` в демюльтиплексоре не сработала (format-string в
+  flash недоступен из IRAM-handler'а) — откачена.
+- Консоль: UART0 (GPIO43/44) через CP210x → `/dev/ttyUSB0`; ROM/MCUboot лог на
+  встроенном USB-serial (`/dev/ttyACM0`, `303a:1001`).
+
+### Файлы
+
+- `patches/nuttx-esp32s3-smp-idlestack.patch` — фикс idle-стека.
+- `configs/esp32s3-smp.frag` + `scripts/build-nuttx-esp32s3.sh` — SMP-фрагмент.

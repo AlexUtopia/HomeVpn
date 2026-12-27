@@ -1,0 +1,28 @@
+diff --git a/arch/xtensa/src/common/xtensa_initialstate.c b/arch/xtensa/src/common/xtensa_initialstate.c
+index 371bf13c33..241e74be72 100644
+--- a/arch/xtensa/src/common/xtensa_initialstate.c
++++ b/arch/xtensa/src/common/xtensa_initialstate.c
+@@ -104,9 +104,20 @@ void up_initial_state(struct tcb_s *tcb)
+ 
+   if (tcb->pid == IDLE_PROCESS_ID)
+     {
+-      tcb->stack_alloc_ptr = g_idlestack;
+-      tcb->stack_base_ptr  = tcb->stack_alloc_ptr;
+-      tcb->adj_stack_size  = CONFIG_IDLETHREAD_STACKSIZE;
++#ifdef CONFIG_SMP
++      /* Only CPU0 uses the static g_idlestack; the secondary CPUs already
++       * got their per-CPU idle stack from up_cpu_idlestack() in
++       * idle_task_initialize() (and must not be clobbered back to
++       * g_idlestack here).
++       */
++
++      if (tcb->cpu == 0)
++#endif
++        {
++          tcb->stack_alloc_ptr = g_idlestack;
++          tcb->stack_base_ptr  = tcb->stack_alloc_ptr;
++          tcb->adj_stack_size  = CONFIG_IDLETHREAD_STACKSIZE;
++        }
+ 
+ #ifdef CONFIG_STACK_COLORATION
+       /* If stack debug is enabled, then fill the stack with a
