@@ -1501,15 +1501,27 @@ nuttx-apps) к CPU0, CPU1 оставить свободным под ЦОС/inte
 - Сборка SMP+PROTECTED ✅ (комбинация без референса в дереве).
 - JTAG: CPU1 стабильно в `up_idle` (idle-цикл), fault исчез.
 
-### 🔴 Осталось: шторм прерываний на CPU0 (консоль молчит)
+### ✅ РЕШЕНО: шторм прерываний на CPU0 (2026-12-28)
 
-- CPU0 непрерывно в `_xtensa_level1_handler` → `xtensa_int_decode`; GDB:
-  `a2=6` (`XTENSA_IRQ_DEMUX`), `interrupt=0x19040`, `intenable=0x2332e`.
-- Какой-то периферийный IRQ (через interrupt-matrix → DEMUX) включён, но не
-  гасится → шторм → основной цикл CPU0 (и консоль UART0) голодает.
-- Гипотеза: esp_timer/SYSTIMER или Wi-Fi ISR под SMP (`CONFIG_ESP_TIMER_ISR_AFFINITY_CPU0`).
-- Инструментация `ets_printf` в демюльтиплексоре не сработала (format-string в
-  flash недоступен из IRAM-handler'а) — откачена.
+- **Симптом (было)**: CPU0 непрерывно в `_xtensa_level1_handler` →
+  `xtensa_int_decode`; `a2=6` (`XTENSA_IRQ_DEMUX`), консоль молчит. Гипотезы:
+  SYSTIMER/Wi-Fi ISR под SMP, «смещение `core_id*23` в `g_handle_map`».
+- **Обе гипотезы опровергнуты**:
+  - «`core_id*23`» — неверная трактовка дизассемблера `xtensa_int_decode`.
+    Xtensa `subx4 a8,a8,a5` = `(a8<<2) − a5`, а не `a8 − (a5<<2)`: при
+    `a8=27*cpu` (из `addx2`/`addx8`) получаем `108*cpu − cpu = 107*cpu`, т.е.
+    шаг `= NR_IRQS (107)` — индексация `g_handle_map[cpu][irq]` **корректна**
+    для обоих ядер. Ошибки в `esp_cpuint_to_irq`/`xtensa_int_decode` нет.
+  - Шторма нет: система грузится полностью (MCUboot → kernel → rcS → `ifup
+    wlan0` → Wi-Fi), планировщик и тик работают.
+- **Причина**: устаревшие объекты/неполная пересборка (тот же класс, что и
+  КОРЕНЬ 1 — stale single-core `startup.o`). Лечится полной чистой пересборкой
+  (`make distclean` → `phase6-ota-build`).
+- **Проверка (JTAG)**: CPU0 = `xtensa_lowputc` (печать), CPU1 = `up_idle`
+  (`a0 = nx_idle_trampoline`) — прибивка к CPU0 работает, CPU1 свободен.
+- **Вне SMP-скоупа** (не трогаем, Wi-Fi «починен» пользователем): WPA3-SAE
+  зацикленно печатает `heap_caps_free ... not in kernel heap` — cross-heap free
+  PSRAM-буферов mbedtls, лог пользовательского user-heap патча.
 - Консоль: UART0 (GPIO43/44) через CP210x → `/dev/ttyUSB0`; ROM/MCUboot лог на
   встроенном USB-serial (`/dev/ttyACM0`, `303a:1001`).
 
