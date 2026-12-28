@@ -37,3 +37,18 @@ CONFIG_NDEBUG=y
 # форсируем Simple Boot, чтобы не зависеть от bootloader-бинарей.
 CONFIG_ESPRESSIF_SIMPLE_BOOT=y
 # CONFIG_ESP32S3_APP_FORMAT_LEGACY is not set
+
+# Kernel/user SRAM split (PROTECTED). KDRAM 286 КБ -> kernel heap ~186 КБ
+# (запас ~2.3× от пикового использования ~82 КБ, мерялось JTAG по mm_maxused).
+# UDRAM = 337.75КБ − 286КБ = 49.75 КБ — user .data/.bss занимают 10.5 КБ,
+# остальное не нужно (user-heap в PSRAM). По умолчанию 0x30000 (192 КБ) даёт
+# heap всего ~92 КБ, на пике занято 89% — риск OOM под Wi-Fi-нагрузкой.
+#
+# ВАЖНО (потолок): UDRAM_START (= 0x3fc98000 + KERNEL_RAM_SIZE) не должен
+# попадать в тот же 64КБ-блок PMS-SRAM (g_sram_rg3_level_hlimits), что и
+# ROM-reserved-область (dram0_rtos_reserved_start = 0x3fceee34, блок 8 =
+# 0x3fce0000..0x3fceffff). Иначе два split-лайна PMS окажутся в одном блоке
+# -> ломается разграничение доступа DRAM -> SIGSEGV в init_main при старте.
+# Потолок: UDRAM_START <= 0x3fcdff00 (блок 7) => KERNEL_RAM_SIZE <= 0x47f00.
+# 0x48000 (UDRAM_START=0x3fce0000) падает; берём 0x47800 с запасом.
+CONFIG_ESP32S3_KERNEL_RAM_SIZE=0x47800

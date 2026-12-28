@@ -1529,3 +1529,29 @@ nuttx-apps) к CPU0, CPU1 оставить свободным под ЦОС/inte
 
 - `patches/nuttx-esp32s3-smp-idlestack.patch` — фикс idle-стека.
 - `configs/esp32s3-smp.frag` + `scripts/build-nuttx-esp32s3.sh` — SMP-фрагмент.
+
+## 20. Kernel heap: 92 КБ → 186 КБ (`KERNEL_RAM_SIZE`) (2026-12-29)
+
+### Проблема
+
+Kernel heap (свободный KDRAM после статики) был всего **~92 КБ**, а пиковое
+использование под Wi-Fi — **~82 КБ (89%)** (JTAG, `mm_maxused`). Запас ~10 КБ —
+риск OOM. Wi-Fi DMA-буферы выделяются в рантайме из kernel heap (`kmm_malloc`),
+статикой не покрываются.
+
+### Решение
+
+`CONFIG_ESP32S3_KERNEL_RAM_SIZE=0x47800` (286 КБ, было 0x30000/192 КБ) в
+`configs/esp32s3-n32r8v.frag`. Итог: heap **~186 КБ**, пик **~73 КБ (39%)**.
+UDRAM при этом 51.75 КБ — user `.data`/`.bss` нужно всего 10.5 КБ (user-heap в
+PSRAM 8 МБ).
+
+### 🔴 Потолок: 64КБ-блоки PMS-SRAM (0x48000 падает)
+
+`UDRAM_START = 0x3fc98000 + KERNEL_RAM_SIZE` не должен попадать в тот же
+64КБ-блок `g_sram_rg3_level_hlimits`, что и ROM-reserved
+(`dram0_rtos_reserved_start = 0x3fceee34`, блок 8 = `0x3fce0000..0x3fceffff`).
+Иначе два PMS split-лайна в одном блоке → ломается разграничение DRAM →
+`SIGSEGV init_main EXCCAUSE=28 (LoadProhibited)`, `sem->waitlist.head=0x5` (мусор)
+на старте. `0x48000` даёт `UDRAM_START=0x3fce0000` (= начало блока 8) и падает;
+потолок `0x47f00`, взято `0x47800` с запасом.
