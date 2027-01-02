@@ -301,10 +301,10 @@ index 0130b2769d..4dddfdfbf7 100644
  
 diff --git a/libs/libc/machine/xtensa/arch_atomic_psram.c b/libs/libc/machine/xtensa/arch_atomic_psram.c
 new file mode 100644
-index 0000000000..0bc836e9f5
+index 0000000000..59e4512ca3
 --- /dev/null
 +++ b/libs/libc/machine/xtensa/arch_atomic_psram.c
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,326 @@
 +/****************************************************************************
 + * libs/libc/machine/xtensa/arch_atomic_psram.c
 + *
@@ -334,14 +334,24 @@ index 0000000000..0bc836e9f5
 + * address is in external PSRAM, but the ESP32-S3 user heap lives there
 + * (CONFIG_ESP32S3_SPIRAM_USER_HEAP).  This backend reuses the generic
 + * arch_atomic.h machinery (ARCH_ATOMIC_DEFINE / ARCH_SYNC_DEFINE) plus the
-+ * SMP-safe spinlock critical section from arch_atomic_spinlock.c, and adds
-+ * exactly one thing: a runtime SRAM/PSRAM dispatch via the ARCH_ATOMIC_HW_*
-+ * hooks:
++ * SMP-safe spinlock critical section from arch_atomic_spinlock.c, and adds a
++ * runtime SRAM/PSRAM dispatch via the ARCH_ATOMIC_HW_* hooks.  The dispatch
++ * only matters for read-modify-write operations, where GCC would otherwise
++ * inline S32C1I:
 + *
-+ *   - pointer in internal SRAM -> compiler __atomic_* builtin (this file is
-+ *     compiled with -mno-disable-hardware-atomics, so the builtin inlines
-+ *     S32C1I with the exact memory-order barriers GCC emits);
-+ *   - pointer in PSRAM        -> spinlock critical section.
++ *   - RMW (exchange/fetch/compare_exchange) on internal SRAM -> compiler
++ *     __atomic_* builtin (this file is compiled with
++ *     -mno-disable-hardware-atomics, so the builtin inlines S32C1I with the
++ *     exact memory-order barriers GCC emits);
++ *   - RMW on PSRAM -> spinlock critical section (S32C1I is undefined there).
++ *
++ * Plain load/store of 1/2/4 bytes are NOT dispatched: a naturally-aligned
++ * l8ui/l16ui/l32i (s8i/s16i/s32i) is a single memory access and is atomic on
++ * both SRAM and PSRAM.  GCC never emits S32C1I for a load/store, so even with
++ * -mdisable-hardware-atomics the compiler inlines the plain instruction and
++ * never calls the __atomic_store_1/2/4 / __atomic_load_1/2/4 weak functions
++ * (they exist only as a libatomic-ABI fallback).  The STORE/LOAD hooks
++ * therefore always take the builtin, with no SRAM/PSRAM check.
 + *
 + * 8-byte operations always take the critical section: Xtensa has no 64-bit
 + * atomic, so the __atomic_*_8 builtin would emit a call (recursion) instead
@@ -509,17 +519,18 @@ index 0000000000..0bc836e9f5
 +ARCH_ATOMIC_DEFINE(__atomic, uint64_t, 8)
 +
 +/****************************************************************************
-+ * SRAM/PSRAM dispatch hooks: SRAM -> builtin, PSRAM -> atomic_lock().
++ * SRAM/PSRAM dispatch hooks.  Load/store always take the builtin (a plain
++ * instruction, atomic on both SRAM and PSRAM); RMW dispatches SRAM ->
++ * builtin (S32C1I) / PSRAM -> atomic_lock().
 + ****************************************************************************/
 +
 +#undef ARCH_ATOMIC_HW_STORE
 +#define ARCH_ATOMIC_HW_STORE(func, ptr, value, memorder)                   \
-+  do { if (atomic_in_sram(ptr)) { func(ptr, value, memorder); return; } }  \
-+  while (0)
++  do { func(ptr, value, memorder); return; } while (0)
 +
 +#undef ARCH_ATOMIC_HW_LOAD
 +#define ARCH_ATOMIC_HW_LOAD(func, ptr, memorder)                           \
-+  do { if (atomic_in_sram(ptr)) return func(ptr, memorder); } while (0)
++  do { return func(ptr, memorder); } while (0)
 +
 +#undef ARCH_ATOMIC_HW_EXCHANGE
 +#define ARCH_ATOMIC_HW_EXCHANGE(func, ptr, value, memorder)                \

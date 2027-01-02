@@ -1404,6 +1404,15 @@ per-file `-mno-disable-hardware-atomics`, поэтому builtin инлайни�
   `__atomic_*` (НЕ рукописный `S32C1I`/`memw`), а `memory_order` генерит сам GCC.
 - **Аппаратного спинлока у ESP32-S3 нет** (проверено: нет `spinlock_reg.h`,
   ESP-IDF крутит `spinlock_t` на `S32C1I`).
+- **load/store 1/2/4 не диспетчеризуются** (2026-12-29): `s8i/s16i/s32i` и
+  `l8ui/l16ui/l32i` — одиночный шинный доступ, атомарны и в SRAM, и в PSRAM.
+  GCC для load/store никогда не эмитит `S32C1I`, поэтому даже с
+  `-mdisable-hardware-atomics` он инлайнит plain-инструкцию и **не вызывает**
+  weak-функции `__atomic_store_1/2/4`/`__atomic_load_1/2/4` (проверено:
+  0 релокаций на них в `nuttx` и `nuttx_user.elf`; они — лишь fallback для
+  libatomic ABI). Поэтому хуки `ARCH_ATOMIC_HW_STORE`/`_LOAD` всегда зовут
+  builtin, **без** `atomic_in_sram()`; диспетчер SRAM→S32C1I / PSRAM→спинлок
+  остаётся только для RMW (exchange/fetch/compare_exchange).
 
 ### Эмпирически установлено (тулчейн GCC 14.2.0)
 
